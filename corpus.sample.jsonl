@@ -1,0 +1,8 @@
+{"kind": "assistant", "text": "The quick brown fox jumps over the lazy dog. 0123456789"}
+{"kind": "reasoning", "text": "Let me think step by step. First parse the request, then plan the change, then implement it with a minimal diff."}
+{"kind": "assistant", "text": "```swift\nfunc fib(_ n: Int) -> Int {\n    n < 2 ? n : fib(n - 1) + fib(n - 2)\n}\n```"}
+{"kind": "user", "text": "Please summarize this file in three bullet points and cite line numbers."}
+{"kind": "assistant", "text": "{\"status\":\"ok\",\"count\":42,\"items\":[\"a\",\"b\",\"c\"]}"}
+{"kind": "reasoning", "text": "Unicode coverage: café naïve 日本語 한국어 🚀 arrows → ⇒ ⇔ minus −"}
+{"kind": "assistant", "text": "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    print(json.loads(line))"}
+{"kind": "user", "text": "How do I set up a git repository with an initial commit and push it to a remote origin?"}

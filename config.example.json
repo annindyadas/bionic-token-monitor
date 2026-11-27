@@ -1,0 +1,11 @@
+{
+  "bionicRoot": "~/.lmstudio/apps/bionic",
+  "modelsRoot": "~/.lmstudio/models",
+  "apiBase": "http://127.0.0.1:1234",
+  "includeSubSessions": false,
+  "maxGapSecondsForSpeed": 1800,
+  "pricing": {
+    "qwen/qwen3.8-27b": { "inputPerM": 0.60, "outputPerM": 2.40 },
+    "_default": { "inputPerM": 0.60, "outputPerM": 2.40 }
+  }
+}

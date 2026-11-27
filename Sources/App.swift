@@ -1,0 +1,1299 @@
+import SwiftUI
+import AppKit
+import Charts
+
+// MARK: - View models
+
+struct ToolCount: Identifiable {
+    let name: String
+    let count: Int
+    var id: String { name }
+}
+
+struct ModelView: Identifiable {
+    let id: String
+    var calls: Int = 0
+    var tokens: Int = 0
+    var reasoningTokens: Int = 0
+    var avgTps: Double = 0
+    var lastTps: Double = 0
+    var lastCallTs: Int64 = 0
+    var firstTs: Int64 = 0
+    var valueUSD: Double = 0
+    var active: Bool = false
+    var topTools: [ToolCount] = []
+    var hasUsage: Bool { calls > 0 }
+    var thinkingFraction: Double { tokens > 0 ? Double(reasoningTokens) / Double(tokens) : 0 }
+    var thinkingPct: Int { Int((thinkingFraction * 100).rounded()) }
+    
+    // From API (if known)
+    var loadedContextLength: Int?
+    var maxContextLength: Int?
+    var quantization: String?
+    var loaded: Bool = false
+    
+    var shortId: String { shortModelStatic(id) }
+}
+
+func shortModelStatic(_ id: String) -> String {
+    id.split(separator: "/").last.map { String($0) } ?? id
+}
+
+/// A model pricing entry for the Settings UI
+struct ModelPricing: Identifiable {
+    var id: String
+    var inputPerM: Double
+    var outputPerM: Double
+    var isDefault: Bool { id == "_default" }
+}
+
+// MARK: - Engine
+
+@MainActor
+final class Engine: ObservableObject {
+    @Published var menuLabel = "○"
+    @Published var phase: LivePhase = .idle
+    @Published var loadedModel = "—"
+    @Published var loadedContext: Int?
+    @Published var bionicOnline = false
+    @Published var currentTps: Double = 0
+    @Published var speedSub = "no calls yet"
+    @Published var tokensToday = 0
+    @Published var tokensAll = 0
+    @Published var valueUSD = 0.0
+    @Published var avgTps: Double = 0
+    @Published var daily: [(day: Date, tokens: Int)] = []
+    @Published var recent: [RecentCall] = []
+    @Published var models: [ModelView] = []
+    @Published var allKnownModels: [ModelView] = []
+    @Published var tokenizerBadge = "exact"
+    @Published var hasData = false
+    @Published var hasProject = false
+    @Published var fatalError: String?
+    @Published var tab = 0
+    @Published var pulsing = false
+
+    var scanner: Scanner
+    private let api: LiveAPI
+    private var live = LiveModel(data: nil)
+    private var started = false
+
+    init() {
+        let config = Config.load()
+        self.scanner = Scanner(config: config)
+        self.api = LiveAPI(base: config.apiBase)
+    }
+
+    var statusText: String { phase.label }
+
+    func start() {
+        guard !started else { return }
+        started = true
+        scanTick()
+        // Every 1.5 s: incremental journal scan
+        Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { _ in
+            Task { @MainActor in self.scanTick() }
+        }
+        // Dot pulse while generating (0.7 s period)
+        Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { _ in
+            Task { @MainActor in
+                if self.phase == .generating { self.pulsing.toggle() } else { self.pulsing = false }
+            }
+        }
+        // Every 3 s: live model API
+        Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { _ in
+            Task { @MainActor in
+                let m = await self.api.poll()
+                self.live = m
+                self.bionicOnline = m.online
+                self.publishHeader()
+            }
+        }
+    }
+
+    func scanTick() {
+        let r = scanner.scan()
+        self.fatalError = r.error
+        if r.changed { scanner.save() }
+        publish(r)
+    }
+
+    func rescan() {
+        scanner.clearState()
+        scanTick()
+    }
+
+    func openConfig() {
+        Config.writeTemplateIfNeeded()
+        NSWorkspace.shared.open(URL(fileURLWithPath: Paths.configFile))
+    }
+
+    private func publish(_ r: ScanResult) {
+        hasData = r.stats.hasData
+        hasProject = r.hasProject
+        tokensToday = r.stats.tokensToday
+        tokensAll = r.stats.totalTokens
+        valueUSD = r.stats.valueUSD
+        avgTps = r.stats.totalGenSec > 0 ? Double(r.stats.totalTokens) / r.stats.totalGenSec : 0
+        daily = r.stats.daily
+        recent = r.stats.recent
+        phase = r.phase
+        tokenizerBadge = r.stats.estTokens == 0 ? "exact" : "~est."
+
+        if let l = r.stats.latestCall, l.gap > 0 {
+            currentTps = l.tps
+            speedSub = "last call · " + Engine.timeAgo(l.ts)
+        } else if avgTps > 0 {
+            currentTps = avgTps
+            speedSub = "avg (all-time)"
+        } else {
+            currentTps = 0
+            speedSub = "no calls yet"
+        }
+
+        let active = Set(live.loaded.map { $0.id })
+        
+        // Build usage-based models
+        var usageModels: [String: ModelView] = [:]
+        for (modelId, m) in r.stats.byModel {
+            usageModels[modelId] = ModelView(
+                id: modelId,
+                calls: m.calls,
+                tokens: m.tokens,
+                reasoningTokens: m.reasoningTokens,
+                avgTps: m.genSec > 0 ? Double(m.tokens) / m.genSec : 0,
+                lastTps: m.lastCallTps,
+                lastCallTs: m.lastTs,
+                firstTs: m.firstTs,
+                valueUSD: Double(m.tokens) / 1_000_000 * scanner.config.outputPerM(modelId),
+                active: active.contains(modelId),
+                topTools: m.tools.sorted { $0.value > $1.value }
+                    .prefix(3)
+                    .map { ToolCount(name: $0.key, count: $0.value) })
+        }
+
+        // Merge with API-known models (even if no usage yet)
+        var allModels: [String: ModelView] = usageModels
+        for item in live.loaded {
+            let id = item.id
+            if var mv = allModels[id] {
+                // Has usage, just update API info
+                mv.loadedContextLength = item.loadedContextLength
+                mv.maxContextLength = item.maxContextLength
+                mv.quantization = item.quantization
+                mv.loaded = true
+                mv.active = active.contains(id)
+                allModels[id] = mv
+            } else {
+                // New from API, no usage
+                allModels[id] = ModelView(
+                    id: id,
+                    active: active.contains(id),
+                    loadedContextLength: item.loadedContextLength,
+                    maxContextLength: item.maxContextLength,
+                    quantization: item.quantization,
+                    loaded: true)
+            }
+        }
+
+        // Sort: active first, then by last usage, then alphabetical
+        var sortedModels = allModels.values.sorted { a, b in
+            let aa = a.active ? 0 : 1
+            let bb = b.active ? 0 : 1
+            if aa != bb { return aa < bb }
+            if a.hasUsage && b.hasUsage { return a.lastCallTs > b.lastCallTs }
+            if a.hasUsage { return true }
+            if b.hasUsage { return false }
+            return a.id < b.id
+        }
+
+        models = sortedModels
+        allKnownModels = sortedModels
+        publishHeader()
+        menuLabel = computeMenuLabel()
+    }
+
+    private func publishHeader() {
+        guard bionicOnline, let item = bestLoaded() else {
+            loadedModel = bionicOnline ? "no LLM loaded" : "Bionic offline"
+            loadedContext = nil
+            return
+        }
+        loadedModel = Engine.shortModel(item.id)
+        loadedContext = item.loadedContextLength ?? item.maxContextLength
+    }
+
+    /// Prefer the loaded model with the most recent usage; else the first loaded one.
+    private func bestLoaded() -> LiveModel.Item? {
+        let loaded = live.loaded
+        guard !loaded.isEmpty else { return nil }
+        var best: LiveModel.Item?
+        var bestTs: Int64 = 0
+        for it in loaded {
+            let ts = models.first { $0.id == it.id }?.lastCallTs ?? 0
+            if ts > bestTs {
+                bestTs = ts
+                best = it
+            }
+        }
+        return best ?? loaded.first
+    }
+
+    private func computeMenuLabel() -> String {
+        guard hasData else { return "○" }
+        let num = currentTps > 0 ? String(format: "%.1f t/s", currentTps) : "—"
+        switch phase {
+        case .generating: return "⚡︎ " + num
+        case .toolRunning: return "⚙︎ " + num
+        case .idle: return "● " + num
+        }
+    }
+
+    // MARK: helpers
+
+    static func shortModel(_ id: String) -> String {
+        id.split(separator: "/").last.map { String($0) } ?? id
+    }
+
+    static func timeAgo(_ ts: Int64) -> String {
+        let s = max(0, (Int64(Date().timeIntervalSince1970 * 1000) - ts) / 1000)
+        if s < 60 { return "\(s) s ago" }
+        if s < 3600 { return "\(s / 60) m ago" }
+        if s < 86400 { return "\(s / 3600) h ago" }
+        return "\(s / 86400) d ago"
+    }
+
+    static func fmtInt(_ n: Int) -> String {
+        n.formatted(.number.grouping(.automatic))
+    }
+
+    static let hmFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    static let dateFormatterFull: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .medium
+        f.timeStyle = .none
+        return f
+    }()
+
+    static func timeHM(_ ts: Int64) -> String {
+        hmFormatter.string(from: Date(timeIntervalSince1970: Double(ts) / 1000))
+    }
+
+    static func dateStr(_ ts: Int64) -> String {
+        guard ts > 0 else { return "—" }
+        return dateFormatterFull.string(from: Date(timeIntervalSince1970: Double(ts) / 1000))
+    }
+}
+// MARK: - App
+
+struct MenuBarLabel: View {
+    @ObservedObject var engine: Engine
+    var body: some View {
+        Text(engine.menuLabel)
+    }
+}
+
+struct TokenMonitorApp: App {
+    @StateObject private var engine = Engine()
+
+    var body: some Scene {
+        MenuBarExtra {
+            ContentView(engine: engine)
+                .frame(width: 420, height: 560)
+        } label: {
+            MenuBarLabel(engine: engine)
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
+
+// MARK: - Content
+
+struct ContentView: View {
+    @ObservedObject var engine: Engine
+
+    var body: some View {
+        VStack(spacing: 0) {
+            tabBar
+            Divider()
+            // Fixed slot: content gets exactly the remaining height and is top-aligned.
+            // If a tab's content is too tall it clips at the bottom instead of
+            // overflowing the layout and pushing the tab bar off-screen.
+            content
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task { engine.start() }
+    }
+
+    // Tab bar: four explicit buttons, whole area clickable,
+    // plus window actions (recalculate / quit) as icons at the top right.
+    private var tabBar: some View {
+        HStack(spacing: 0) {
+            tabButton(0, "Overview")
+            tabButton(1, "Models")
+            tabButton(2, "Settings")
+            tabButton(3, "About")
+            HStack(spacing: 2) {
+                TabIconButton(systemName: "arrow.clockwise", help: "Recalculate all metrics") {
+                    engine.rescan()
+                }
+                TabIconButton(systemName: "power", help: "Quit Token Monitor") {
+                    NSApplication.shared.terminate(nil)
+                }
+            }
+            .padding(.trailing, 10)
+        }
+        .frame(height: 40)
+        .frame(maxWidth: .infinity)
+        .background(Color(.windowBackgroundColor))
+    }
+
+    private func tabButton(_ index: Int, _ title: String) -> some View {
+        Button {
+            engine.tab = index
+        } label: {
+            Text(title)
+                .font(.system(size: 13, weight: engine.tab == index ? .semibold : .regular))
+                .foregroundColor(engine.tab == index ? .blue : .secondary)
+                // Full cell: the whole 40pt-tall, 1/4-width area is clickable,
+                // not just the text.
+                .frame(maxWidth: .infinity, minHeight: 40)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(engine.tab == index ? Color.blue.opacity(0.10) : Color.clear)
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if engine.tab == 0 {
+            OverviewView(engine: engine)
+        } else if engine.tab == 1 {
+            ModelsView(engine: engine)
+        } else if engine.tab == 2 {
+            SettingsView(engine: engine)
+        } else {
+            AboutView(engine: engine)
+        }
+    }
+}
+
+// MARK: - Card helper
+
+struct AppCard<Content: View>: View {
+    let content: Content
+    
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+    
+    var body: some View {
+        content
+            .padding(10)
+            .background(Color(.windowBackgroundColor).opacity(0.5))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(Color.gray.opacity(0.2), lineWidth: 1)
+            )
+            .background(Color(.windowBackgroundColor).opacity(0.2), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+// MARK: - Overview
+
+class TimeRangeState: ObservableObject {
+    @Published var selected: TimeRange = .daily
+}
+
+enum TimeRange: String, CaseIterable {
+    case daily = "Daily"
+    case weekly = "Weekly"
+    case monthly = "Monthly"
+    case yearly = "Yearly"
+    
+    var label: String { rawValue }
+
+    /// Calendar unit used for bucketing + chart bars.
+    var unit: Calendar.Component {
+        switch self {
+        case .daily: return .day
+        case .weekly: return .weekOfYear
+        case .monthly: return .month
+        case .yearly: return .year
+        }
+    }
+
+    /// How many buckets to show.
+    var periods: Int {
+        switch self {
+        case .daily: return 14
+        case .weekly: return 14
+        case .monthly: return 12
+        case .yearly: return 5
+        }
+    }
+}
+
+struct OverviewView: View {
+    @ObservedObject var engine: Engine
+    @StateObject private var timeRangeState = TimeRangeState()
+
+    private let cardColumns = [GridItem(.flexible()), GridItem(.flexible())]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                if let err = engine.fatalError {
+                    errorBanner(err)
+                }
+                if !engine.hasData {
+                    emptyState
+                } else {
+                    heroRow
+                    statsCard
+                    if !engine.daily.allSatisfy({ $0.tokens == 0 }) {
+                        sparklineCard
+                    }
+                    if !engine.recent.isEmpty {
+                        recentCallsCard
+                    }
+                }
+            }
+            .padding(10)
+        }
+    }
+
+    private var heroRow: some View {
+        AppCard {
+            HStack(spacing: 16) {
+                // Left: hero metric
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(engine.currentTps, format: .number.precision(.fractionLength(1)))
+                            .font(.system(size: 40, weight: .bold, design: .rounded).monospacedDigit())
+                        Text("tok/s")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(engine.speedSub)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                }
+                
+                Spacer()
+                
+                // Right: secondary metrics
+                VStack(alignment: .trailing, spacing: 4) {
+                    HStack(spacing: 4) {
+                        Text("Avg")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                        Text(engine.avgTps > 0 ? String(format: "%.1f t/s", engine.avgTps) : "—")
+                            .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                    }
+                    HStack(spacing: 4) {
+                        Text("Calls")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                        Text(Engine.fmtInt(engine.recent.count))
+                            .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                    }
+                }
+            }
+        }
+    }
+
+    private var statsCard: some View {
+        AppCard {
+            LazyVGrid(columns: cardColumns, spacing: 10) {
+                StatCard(title: "Tokens today", value: Engine.fmtInt(engine.tokensToday))
+                StatCard(title: "Tokens (all)", value: Engine.fmtInt(engine.tokensAll))
+                StatCard(title: "Est. $ value", value: "$" + String(format: "%.2f", engine.valueUSD))
+                StatCard(title: "Calls today",
+                         value: Engine.fmtInt(engine.recent.count))
+            }
+        }
+    }
+
+    private var sparklineCard: some View {
+        AppCard {
+            VStack(alignment: .center, spacing: 6) {
+                // Simple radio-group style switcher: plain static segments,
+                // no native segmented control, no selection spring animations.
+                HStack(spacing: 3) {
+                    ForEach(TimeRange.allCases, id: \.self) { tr in
+                        Text(tr.label)
+                            .font(.system(size: 11, weight: timeRangeState.selected == tr ? .semibold : .regular))
+                            .foregroundColor(timeRangeState.selected == tr ? .white : .secondary)
+                            .frame(width: 52)
+                            .padding(.vertical, 4)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(timeRangeState.selected == tr ? Color.blue : Color.gray.opacity(0.15))
+                            )
+                            .contentShape(Rectangle())
+                            .onTapGesture { selectRange(tr) }
+                    }
+                }
+                Chart(timeRangeData, id: \.day) { d in
+                    BarMark(x: .value("Period", d.day, unit: timeRangeState.selected.unit), y: .value("Tokens", d.tokens))
+                        .foregroundStyle(.tint)
+                }
+                .chartXAxis {
+                    if timeRangeState.selected == .daily {
+                        AxisMarks(values: .stride(by: .day, count: 5))
+                    } else {
+                        AxisMarks()
+                    }
+                }
+                // Flexible height: absorbs layout pressure so the tab
+                // always fits the window without scrolling.
+                .frame(minHeight: 36, maxHeight: 70)
+                // No animation when the data / range changes: instant switch.
+                .transaction { $0.animation = nil }
+            }
+        }
+    }
+
+    // Instant, animation-free selection (radio button behaviour).
+    private func selectRange(_ tr: TimeRange) {
+        guard timeRangeState.selected != tr else { return }
+        var t = Transaction()
+        t.disablesAnimations = true
+        withTransaction(t) {
+            timeRangeState.selected = tr
+        }
+    }
+
+    /// Buckets the raw daily entries into calendar periods (day / week /
+    /// month / year), sums tokens per bucket, and keeps the most recent
+    /// `periods` buckets. This is what actually makes the Daily/Weekly/
+    /// Monthly/Yearly switch change the graph.
+    private var timeRangeData: [(day: Date, tokens: Int)] {
+        let calendar = Calendar.current
+        return aggregate(unit: timeRangeState.selected.unit,
+                         periods: timeRangeState.selected.periods,
+                         calendar: calendar,
+                         now: Date())
+    }
+
+    private func aggregate(unit: Calendar.Component, periods: Int, calendar: Calendar, now: Date) -> [(day: Date, tokens: Int)] {
+        var buckets: [Date: Int] = [:]
+        for entry in engine.daily {
+            guard let interval = calendar.dateInterval(of: unit, for: entry.day) else { continue }
+            buckets[interval.start, default: 0] += entry.tokens
+        }
+        guard let cutoff = calendar.date(byAdding: unit, value: -periods, to: now) else { return [] }
+        return buckets
+            .filter { $0.key >= cutoff }
+            .sorted { $0.key < $1.key }
+            .map { (day: $0.key, tokens: $0.value) }
+    }
+
+    private var recentCallsCard: some View {
+        AppCard {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Recent calls")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(Array(engine.recent.prefix(4))) { c in
+                    HStack(spacing: 6) {
+                        Text(String(format: "%.1f t/s", c.tps))
+                            .font(.system(size: 12).monospacedDigit())
+                            .foregroundStyle(.primary)
+                        Text("· " + Engine.fmtInt(c.tokens) + " tok")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        Text("· " + Engine.shortModel(c.model))
+                            .font(.system(size: 12))
+                            .lineLimit(1)
+                        Spacer()
+                        Text(Engine.timeHM(c.ts))
+                            .font(.system(size: 12))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(5)
+                    .background(Color.gray.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
+                }
+            }
+        }
+    }
+
+    private var emptyState: some View {
+        AppCard {
+            VStack(spacing: 8) {
+                Image(systemName: "chart.line.uptrend.xyaxis")
+                    .font(.system(size: 28))
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 6)
+                Text(engine.hasProject
+                     ? "No assistant calls found yet."
+                     : "No sessions found — is Bionic installed?\nRun: TokenMonitor --doctor")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, 12)
+        }
+    }
+
+    private func errorBanner(_ err: String) -> some View {
+        AppCard {
+            Text(err)
+                .font(.system(size: 11))
+                .foregroundStyle(.red)
+        }
+    }
+}
+
+struct StatCard: View {
+    let title: String
+    let value: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 16, weight: .semibold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+// MARK: - Tab icon button
+
+struct TabIconButton: View {
+    let systemName: String
+    let help: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 12, weight: .medium))
+                .frame(width: 26, height: 26)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+        .help(help)
+    }
+}
+
+// MARK: - Models View
+
+struct ModelsView: View {
+    @ObservedObject var engine: Engine
+    @StateObject private var expandedState = ExpandedModelsState()
+
+    var body: some View {
+        if engine.allKnownModels.isEmpty {
+            VStack {
+                Image(systemName: "cpu")
+                    .font(.system(size: 28))
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 16)
+                Text(engine.hasProject
+                     ? "No models with usage yet."
+                     : "No sessions found — is Bionic installed?\nRun: TokenMonitor --doctor")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(20)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            // Scrollable: the model list grows with every model Bionic has seen.
+            ScrollView {
+                VStack(spacing: 8) {
+                    ForEach(engine.allKnownModels) { m in
+                        ModelAccordion(model: m, isExpanded: expandedState.isExpanded(m.id), onToggle: { expandedState.toggle(m.id) })
+                    }
+                }
+                .padding(12)
+            }
+        }
+    }
+}
+
+// MARK: - Model Accordion
+
+struct ModelAccordion: View {
+    let model: ModelView
+    let isExpanded: Bool
+    let onToggle: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Header — fully clickable
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    onToggle()
+                }
+            } label: {
+                modelHeader
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            
+            // Expanded details
+            if isExpanded {
+                Divider()
+                    .padding(.horizontal, 12)
+                modelDetails
+                    .padding(12)
+            }
+        }
+        .background(Color(.windowBackgroundColor).opacity(0.5))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.gray.opacity(0.2), lineWidth: 1)
+        )
+        .background(Color(.windowBackgroundColor).opacity(0.2), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var modelHeader: some View {
+        HStack(spacing: 10) {
+            // Expand/collapse chevron
+            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 16)
+            
+            // Model name and stats
+            VStack(alignment: .leading, spacing: 2) {
+                Text(model.shortId)
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+                if model.hasUsage {
+                    Text(Engine.fmtInt(model.calls) + " calls · " + Engine.fmtInt(model.tokens) + " tok")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("No usage yet")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            
+            Spacer()
+            
+            // Badges
+            if model.active {
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text("active")
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(.green.opacity(0.15), in: Capsule())
+                        .foregroundStyle(.green)
+                    if model.loaded {
+                        Text("loaded")
+                            .font(.system(size: 9, weight: .bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(.blue.opacity(0.15), in: Capsule())
+                            .foregroundStyle(.blue)
+                    }
+                }
+            }
+        }
+        .padding(10)
+    }
+
+    private var modelDetails: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Stats grid
+            HStack(spacing: 24) {
+                VStack(alignment: .leading, spacing: 5) {
+                    detailRow("Calls", Engine.fmtInt(model.calls))
+                    detailRow("Output tokens", Engine.fmtInt(model.tokens))
+                    if model.reasoningTokens > 0 {
+                        detailRow("Reasoning tokens", Engine.fmtInt(model.reasoningTokens))
+                    }
+                }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 5) {
+                    detailRow("Avg speed", model.avgTps > 0 ? String(format: "%.1f t/s", model.avgTps) : "—")
+                    detailRow("Last speed", model.lastTps > 0 ? String(format: "%.1f t/s", model.lastTps) : "—")
+                    detailRow("Est. $ value", "$" + String(format: "%.2f", model.valueUSD))
+                }
+            }
+            
+            // Thinking fraction bar
+            if model.hasUsage && model.thinkingPct > 0 {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Thinking")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(String(model.thinkingPct) + "%")
+                            .font(.system(size: 11).monospacedDigit())
+                    }
+                    GeometryReader { g in
+                        ZStack(alignment: .leading) {
+                            RoundedRectangle(cornerRadius: 2).fill(.quaternary)
+                            RoundedRectangle(cornerRadius: 2)
+                                .fill(.tint)
+                                .frame(width: g.size.width * model.thinkingFraction)
+                        }
+                    }
+                    .frame(height: 5)
+                }
+            }
+            
+            // Dates
+            if model.hasUsage {
+                HStack {
+                    detailRow("First used", Engine.dateStr(model.firstTs))
+                    Spacer()
+                    detailRow("Last used", Engine.dateStr(model.lastCallTs))
+                }
+            }
+            
+            // Top tools
+            if !model.topTools.isEmpty {
+                Text("Top tools: " + model.topTools.map { "\($0.name) (\($0.count))" }
+                    .joined(separator: ", "))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            
+            // Context & quantization
+            HStack {
+                if model.maxContextLength != nil {
+                    detailRow("Context", Engine.fmtInt(model.maxContextLength! / 1024) + "k")
+                }
+                if let q = model.quantization {
+                    detailRow("Quantization", q)
+                }
+                Spacer()
+            }
+        }
+    }
+    
+    private func detailRow(_ k: String, _ v: String) -> some View {
+        HStack {
+            Text(k)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            Spacer()
+            Text(v)
+                .font(.system(size: 11).monospacedDigit())
+        }
+    }
+}
+
+// MARK: - Expanded models state
+
+class ExpandedModelsState: ObservableObject {
+    @Published var expanded: Set<String> = []
+    
+    func toggle(_ id: String) {
+        if expanded.contains(id) {
+            expanded.remove(id)
+        } else {
+            expanded.insert(id)
+        }
+    }
+    
+    func isExpanded(_ id: String) -> Bool {
+        expanded.contains(id)
+    }
+}
+
+// MARK: - Settings View
+
+class SettingsState: ObservableObject {
+    @Published var showAddModel = false
+    @Published var editingModelId: String?
+    @Published var searchQuery = ""
+}
+
+struct SettingsView: View {
+    @ObservedObject var engine: Engine
+    @StateObject private var settings = SettingsState()
+
+    private var filteredModels: [ModelPricing] {
+        let config = engine.scanner.config
+        var models = config.pricing.map { ModelPricing(id: $0.key, inputPerM: $0.value.inputPerM, outputPerM: $0.value.outputPerM) }
+        if !settings.searchQuery.isEmpty {
+            models = models.filter { $0.id.localizedCaseInsensitiveContains(settings.searchQuery) }
+        }
+        models.sort { $0.id < $1.id }
+        return models
+    }
+
+    var body: some View {
+        // Scrollable: the pricing list grows with every added model,
+        // so the card stack can exceed the window height.
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                defaultPricingCard
+                modelPricingCard
+                advancedCard
+                actionsCard
+            }
+            .padding(12)
+        }
+        .onChange(of: engine.scanner.config) { _ in
+            Config.save(engine.scanner.config)
+        }
+        .sheet(isPresented: $settings.showAddModel) {
+            AddModelSheet(engine: engine)
+        }
+        .sheet(isPresented: Binding(
+            get: { settings.editingModelId != nil },
+            set: { if !$0 { settings.editingModelId = nil } }
+        )) {
+            if let id = settings.editingModelId {
+                if let mp = engine.scanner.config.pricing[id] {
+                    EditModelSheet(engine: engine, modelId: id, inputPrice: mp.inputPerM, outputPrice: mp.outputPerM)
+                }
+            }
+        }
+    }
+
+    private var defaultPricingCard: some View {
+        AppCard {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Default Pricing")
+                    .font(.system(size: 13, weight: .semibold))
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Input tokens")
+                            .font(.system(size: 11))
+                        Text("Output tokens")
+                            .font(.system(size: 11))
+                    }
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 3) {
+                        TextField("Per 1M tokens", value: Binding(
+                            get: { engine.scanner.config.defaultPricing?.inputPerM ?? 0 },
+                            set: { value in
+                                if var dp = engine.scanner.config.defaultPricing {
+                                    dp.inputPerM = value
+                                    engine.scanner.config.defaultPricing = dp
+                                }
+                            }
+                        ), format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 110)
+                        TextField("Per 1M tokens", value: Binding(
+                            get: { engine.scanner.config.defaultPricing?.outputPerM ?? 0 },
+                            set: { value in
+                                if var dp = engine.scanner.config.defaultPricing {
+                                    dp.outputPerM = value
+                                    engine.scanner.config.defaultPricing = dp
+                                }
+                            }
+                        ), format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 110)
+                    }
+                }
+            }
+        }
+    }
+
+    private var modelPricingCard: some View {
+        AppCard {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Model Pricing")
+                    .font(.system(size: 13, weight: .semibold))
+                HStack(spacing: 10) {
+                    TextField("Search models...", text: $settings.searchQuery)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(maxWidth: .infinity)
+                    Button("Add Model") { settings.showAddModel = true }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                }
+
+                if filteredModels.isEmpty {
+                    Text(settings.searchQuery.isEmpty ? "No custom pricing set yet.\nAdd models to get started."
+                                            : "No models match '\(settings.searchQuery)'")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(20)
+                } else {
+                    VStack(spacing: 5) {
+                        ForEach(filteredModels) { mp in
+                            modelPricingRow(mp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var advancedCard: some View {
+        AppCard {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Advanced")
+                    .font(.system(size: 13, weight: .semibold))
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Max gap for speed calc (sec)")
+                            .font(.system(size: 11))
+                        Spacer()
+                        TextField("", value: $engine.scanner.config.maxGapSecondsForSpeed, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 90)
+                    }
+                    Toggle("Include sub-sessions", isOn: $engine.scanner.config.includeSubSessions)
+                }
+            }
+        }
+    }
+
+    private var actionsCard: some View {
+        AppCard {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Actions")
+                    .font(.system(size: 13, weight: .semibold))
+                VStack(spacing: 6) {
+                    Button("Rescan Journal") { engine.rescan() }
+                        .frame(maxWidth: .infinity)
+                    Button("Open Config File") { engine.openConfig() }
+                        .frame(maxWidth: .infinity)
+                }
+            }
+        }
+    }
+
+    private func modelPricingRow(_ mp: ModelPricing) -> some View {
+        HStack(spacing: 8) {
+            Text(mp.id)
+                .font(.system(size: 11))
+                .lineLimit(1)
+            Spacer()
+            Text("In: $" + String(format: "%.2f", mp.inputPerM))
+                .font(.system(size: 10).monospacedDigit())
+                .foregroundStyle(.secondary)
+            Text("Out: $" + String(format: "%.2f", mp.outputPerM))
+                .font(.system(size: 10).monospacedDigit())
+                .foregroundStyle(.secondary)
+            Button(action: { settings.editingModelId = mp.id }) {
+                Image(systemName: "pencil")
+                    .font(.system(size: 11))
+            }
+            .buttonStyle(.plain)
+            Button(action: {
+                var config = engine.scanner.config
+                config.pricing[mp.id] = nil
+                Config.save(config)
+            }) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.red)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(7)
+        .background(Color.gray.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+    }
+}
+
+class AddModelState: ObservableObject {
+    @Published var modelId = ""
+    @Published var inputPrice = 0.0
+    @Published var outputPrice = 2.40
+}
+
+struct AddModelSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var engine: Engine
+    @StateObject private var state = AddModelState()
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Text("Add Model Pricing")
+                .font(.title3)
+            VStack(alignment: .leading, spacing: 10) {
+                TextField("Model ID (e.g., gpt-4o)", text: $state.modelId)
+                    .textFieldStyle(.roundedBorder)
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading) {
+                        Text("Input price (per 1M)")
+                            .font(.system(size: 11))
+                        TextField("0.00", value: $state.inputPrice, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: .infinity)
+                    }
+                    VStack(alignment: .leading) {
+                        Text("Output price (per 1M)")
+                            .font(.system(size: 11))
+                        TextField("0.00", value: $state.outputPrice, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+            .frame(width: 300)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .buttonStyle(.bordered)
+                Button("Add") {
+                    guard !state.modelId.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+                    var config = engine.scanner.config
+                    config.pricing[state.modelId] = Pricing(inputPerM: state.inputPrice, outputPerM: state.outputPrice)
+                    Config.save(config)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(state.modelId.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding()
+        .frame(width: 340)
+    }
+}
+
+class EditModelState: ObservableObject {
+    var modelId: String
+    var inputPrice: Double
+    var outputPrice: Double
+    
+    init(modelId: String, inputPrice: Double, outputPrice: Double) {
+        self.modelId = modelId
+        self.inputPrice = inputPrice
+        self.outputPrice = outputPrice
+    }
+}
+
+struct EditModelSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var engine: Engine
+    @ObservedObject var state: EditModelState
+
+    init(engine: Engine, modelId: String, inputPrice: Double, outputPrice: Double) {
+        self.engine = engine
+        self.state = EditModelState(modelId: modelId, inputPrice: inputPrice, outputPrice: outputPrice)
+    }
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Text("Edit Model Pricing")
+                .font(.title3)
+            VStack(alignment: .leading, spacing: 10) {
+                TextField("Model ID", text: $state.modelId)
+                    .textFieldStyle(.roundedBorder)
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading) {
+                        Text("Input price (per 1M)")
+                            .font(.system(size: 11))
+                        TextField("0.00", value: $state.inputPrice, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: .infinity)
+                    }
+                    VStack(alignment: .leading) {
+                        Text("Output price (per 1M)")
+                            .font(.system(size: 11))
+                        TextField("0.00", value: $state.outputPrice, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+            .frame(width: 300)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .buttonStyle(.bordered)
+                Button("Save") {
+                    guard !state.modelId.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+                    var config = engine.scanner.config
+                    config.pricing[state.modelId] = Pricing(inputPerM: state.inputPrice, outputPerM: state.outputPrice)
+                    Config.save(config)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(state.modelId.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding()
+        .frame(width: 340)
+    }
+}
+
+// MARK: - About View
+
+struct AboutView: View {
+    @ObservedObject var engine: Engine
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Spacer()
+            
+            // Logo/Icon
+            Image(systemName: "gauge.with.needle")
+                .font(.system(size: 48))
+                .foregroundStyle(.blue)
+                .padding(.bottom, 4)
+            
+            // App name
+            Text("Token Monitor")
+                .font(.title2)
+                .fontWeight(.bold)
+            
+            // Version
+            Text("Version 2.0.0")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            
+            Divider()
+            
+            // Creator info
+            VStack(spacing: 6) {
+                Text("Created by")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Text("Annindya Das")
+                    .font(.title3)
+                    .fontWeight(.semibold)
+                Text("© 2026")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            
+            Divider()
+            
+            // Description
+            Text("A macOS menu bar widget for tracking LLM token metrics from your Bionic AI harness. Monitor token usage, speed, costs, and model performance in real-time.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 20)
+            
+            // Tech stack
+            VStack(spacing: 4) {
+                Text("Built with SwiftUI")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                Text("macOS 13+ · Apple Silicon")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+            }
+            
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(20)
+    }
+}

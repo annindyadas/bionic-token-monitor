@@ -1,0 +1,162 @@
+# Token Monitor
+
+Native macOS menu-bar widget for **LM Studio Bionic** — the local-LLM agent harness.
+It tracks your token metrics in real time: current and average generation speed
+(tokens/sec), tokens today / total, estimated dollar value, per-model statistics,
+a daily / weekly / monthly / yearly usage chart, and a recent-calls feed.
+
+It works with **any model you load into Bionic** — no per-model setup. Token
+counting uses each model's own `tokenizer.json` (BPE), with a character-count
+heuristic fallback for models that ship none.
+
+- Pure Swift + SwiftUI (`MenuBarExtra`) — no Python, no browser, no network beyond `127.0.0.1`
+- Reads Bionic session journals **read-only** — never writes to Bionic's data
+- Zero third-party dependencies; builds with plain `swiftc` (Xcode Command Line Tools)
+
+## Features
+
+- **Overview** — hero current tokens/sec, calls today, tokens today & total with
+  estimated $ value, a usage bar chart with a Daily / Weekly / Monthly / Yearly
+  range switcher, and the last few calls with per-call speed.
+- **Live status** — menu-bar label + in-app phase indicator
+  (Generating / Tool running / Idle) driven by the Bionic local API and the
+  journal's activity gaps.
+- **Models** — one accordion per model you have used, sorted by recent use:
+  call count, total tokens, average speed, estimated $, tools used, first/last
+  used. New models appear automatically as you use them.
+- **Dynamic model discovery** — tokenizers are discovered from your models root
+  (`~/.lmstudio/models/<publisher>/<model>/tokenizer.json`); models without one
+  fall back to the `chars/3.5` heuristic and are marked as estimates.
+- **Pricing editor** — per-model input/output $ per 1M tokens with a default
+  price, searchable, add/edit/delete, auto-saved as you type.
+- **Settings** — Bionic root, models root, API base, sub-session inclusion,
+  speed gap threshold; auto-saved.
+- **About** — version and creator info.
+- **CLI** — environment check, JSON dump, state reset, and a BPE self-test
+  (see below).
+
+## How it works
+
+1. **Data source** — for each Bionic project, the app opens the session journal
+   `<bionicRoot>/projects/<project>/.internal/ng-sessions.sqlite` as a
+   read-only SQLite database (WAL-safe: prefers `mode=ro`, falls back to a
+   read-write handle with `PRAGMA query_only = ON`).
+2. **Incremental scan** — `state.json` stores per-session scan frontiers and a
+   cache of per-entry metadata (model, tokens, timing, tools). On each tick the
+   scanner walks only new journal entries. All aggregates are **derived** from
+   the entry cache (never mutated incrementally), so replays, forks, and
+   shared chains cannot double-count.
+3. **Token counting** — for each entry the model's BPE `tokenizer.json` is
+   loaded and counted exactly; if the tokenizer is missing, `chars / 3.5` is
+   used and the entry is flagged as an estimate.
+4. **Speed & phase** — per-call speed = tokens / generation seconds, with a
+   configurable gap threshold (`maxGapSecondsForSpeed`, default 1800 s) that
+   splits stalls. The phase (generating / tool running / idle) comes from the
+   live journal tail plus polling the Bionic local API
+   (`http://127.0.0.1:1234/api/v0/models`).
+5. **Money** — estimated $ = input tokens × input price + output tokens ×
+   output price, per model, with a `_default` fallback. For local models this
+   is a comparison aid, not a billing figure.
+6. **Persistence** — config and scan state live in
+   `~/Library/Application Support/TokenMonitor/` (`config.json`,
+   `state.json`). A template config is written on first launch; everything else
+   can be edited from the Settings tab.
+
+## Requirements
+
+- macOS 13+ on Apple Silicon (arm64)
+- Xcode Command Line Tools: `xcode-select --install`
+- LM Studio Bionic (running, or at least with existing session history)
+
+## Build & run
+
+```sh
+./build.sh            # build TokenMonitor.app and launch it
+./build.sh --no-open  # build only
+```
+
+The app runs in the menu bar (no Dock icon). Quit from the power icon at the
+top-right of the widget, or `pkill TokenMonitor`. The refresh icon next to it
+forces a full journal rescan.
+
+The binary is unsigned. On your own machine that's fine; if you copy the app to
+another Mac, Gatekeeper will ask — right-click → Open, or
+`xattr -dr com.apple.quarantine TokenMonitor.app`.
+
+## CLI
+
+The same binary doubles as a CLI tool:
+
+```sh
+BIN=TokenMonitor.app/Contents/MacOS/TokenMonitor
+
+$BIN --doctor        # check Bionic root, journal layout, tokenizers, state
+$BIN --dump          # one scan + derived stats as JSON (validation/baselines)
+$BIN --rescan        # clear scan state; next launch full-scans the journal
+$BIN --selftest corpus.jsonl [tokenizer.json]
+                     # print "<line> <token count>" per corpus line
+```
+
+`--selftest` is how the BPE implementation is validated:
+`tools/check_selftest.py` compares the app's counts against the Hugging Face
+`tokenizers` library on a corpus and requires a 100% exact match. A synthetic
+starter corpus is provided as `corpus.sample.jsonl`
+(`cp corpus.sample.jsonl corpus.jsonl`).
+
+## Development tools (`tools/`)
+
+- `make_corpus.py` — extract a tokenization test corpus from the journal.
+- `check_selftest.py` — verify the app's BPE against HF `tokenizers`
+  (needs a venv with `tokenizers` installed).
+- `analyze_journal.py` — ad-hoc journal exploration (schema walk, entry dumps).
+
+## Configuration
+
+`~/Library/Application Support/TokenMonitor/config.json` (template below; all
+fields optional, defaults in parentheses). Can also be overridden per launch via
+`TOKEN_MONITOR_BIONIC_ROOT` / `TOKEN_MONITOR_MODELS_ROOT` environment variables.
+
+| Field | Default | Meaning |
+|---|---|---|
+| `bionicRoot` | `~/.lmstudio/apps/bionic` | Where Bionic stores projects/journals |
+| `modelsRoot` | `~/.lmstudio/models` | Where model folders + `tokenizer.json` live |
+| `apiBase` | `http://127.0.0.1:1234` | Bionic local API for live model state |
+| `includeSubSessions` | `false` | Count sub-agent sessions too |
+| `maxGapSecondsForSpeed` | `1800` | Idle gap (s) that splits a generation for speed math |
+| `pricing` | `_default: 0.60 / 2.40` | Per-model `{inputPerM, outputPerM}` |
+
+## Limitations
+
+- **Apple Silicon only** — the build targets `arm64-apple-macosx13.0`; no Intel build.
+- **Bionic-dependent** — there is no data without Bionic session journals; if
+  Bionic changes its journal schema the parser may break (`--doctor` reports the
+  expected layout, and a rescan recovers from partial damage).
+- **Money is an estimate** — it only means what you configure it to mean; useful
+  for comparing models, not for invoicing.
+- **Heuristic fallback** — models without `tokenizer.json` get `chars/3.5`
+  counts and are marked as estimates in the UI.
+- **Unsigned binary** — Gatekeeper friction when distributing copies.
+- **Live speed is sampled** — phase/speed come from a polling interval plus
+  journal tail activity, not hard real-time signals.
+
+## Project layout
+
+```
+Sources/
+  App.swift       UI (menu bar, tabs, charts, settings, about)
+  Metrics.swift   Scanner, stats, state persistence (no UI)
+  Journal.swift   read-only SQLite wrapper + journal walk
+  BPE.swift       BPE tokenizer (validated 100% vs HF tokenizers)
+  ByteTable.swift byte -> token id helpers for BPE
+  LiveAPI.swift   Bionic local API polling
+  Pricing.swift   config model + paths
+  main.swift      CLI dispatch (--doctor/--selftest/--rescan/--dump) + app entry
+build.sh          swiftc build + .app bundle + Info.plist
+tools/            Python dev/verification scripts
+config.example.json
+corpus.sample.jsonl
+```
+
+## Creator
+
+Built by **Annindya Das** · © 2026

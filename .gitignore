@@ -1,0 +1,11 @@
+# Build artifacts
+TokenMonitor.app/
+build-tmp/
+
+# Local machine state (lives in ~/Library/Application Support/TokenMonitor anyway)
+config.json
+corpus.jsonl
+baseline-snapshot/
+
+.DS_Store
+*.swp
