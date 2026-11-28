@@ -15,9 +15,11 @@ heuristic fallback for models that ship none.
 
 ## Features
 
-- **Overview** — hero current tokens/sec, calls today, tokens today & total with
-  estimated $ value, a usage bar chart with a Daily / Weekly / Monthly / Yearly
-  range switcher, and the last few calls with per-call speed.
+- **Overview** — hero current tokens/sec with today's average / peak speed and
+  generation time, tokens today & total with estimated $ value, top model today
+  and loaded-model context window (hover for details), a usage bar chart with a
+  Daily / Weekly / Monthly / Yearly range switcher, and the last few calls with
+  per-call speed, duration and time.
 - **Live status** — menu-bar label + in-app phase indicator
   (Generating / Tool running / Idle) driven by the Bionic local API and the
   journal's activity gaps. When idle for more than a minute the menu bar shows

@@ -77,6 +77,19 @@ final class Engine: ObservableObject {
     @Published var launchAtLoginEnabled = false
     @Published var launchAtLoginError: String?
     @Published var exportMsg: String?
+    @Published var genSecToday = 0.0
+    @Published var peakTpsToday = 0.0
+    @Published var topModelToday = ""
+    @Published var topModelTokensToday = 0
+    @Published var contextLoaded: Int?
+    @Published var contextMax: Int?
+
+    var avgTpsToday: Double { genSecToday > 0 ? Double(tokensToday) / genSecToday : 0 }
+
+    var contextFraction: Double {
+        guard let l = contextLoaded, let m = contextMax, m > 0 else { return 0 }
+        return min(1, Double(l) / Double(m))
+    }
 
     var scanner: Scanner
     private let api: LiveAPI
@@ -145,6 +158,15 @@ final class Engine: ObservableObject {
         recent = r.stats.recent
         phase = r.phase
         lastCallTs = r.stats.latestCall?.ts ?? 0
+        genSecToday = r.stats.genSecToday
+        peakTpsToday = r.stats.peakTpsToday
+        if let top = r.stats.modelTokensToday.max(by: { $0.value < $1.value }) {
+            topModelToday = top.key
+            topModelTokensToday = top.value
+        } else {
+            topModelToday = ""
+            topModelTokensToday = 0
+        }
         tokenizerBadge = r.stats.estTokens == 0 ? "exact" : "~est."
 
         if let l = r.stats.latestCall, l.gap > 0 {
@@ -243,10 +265,14 @@ final class Engine: ObservableObject {
         guard bionicOnline, let item = bestLoaded() else {
             loadedModel = bionicOnline ? "no LLM loaded" : "Bionic offline"
             loadedContext = nil
+            contextLoaded = nil
+            contextMax = nil
             return
         }
         loadedModel = Engine.shortModel(item.id)
         loadedContext = item.loadedContextLength ?? item.maxContextLength
+        contextLoaded = item.loadedContextLength
+        contextMax = item.maxContextLength
     }
 
     /// Prefer the loaded model with the most recent usage; else the first loaded one.
@@ -563,7 +589,7 @@ struct OverviewView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
                 if let err = engine.fatalError {
                     errorBanner(err)
                 }
@@ -603,20 +629,27 @@ struct OverviewView: View {
                 
                 Spacer()
                 
-                // Right: secondary metrics
+                // Right: today's secondary metrics (#2 top model + #3 context live in the stats card as icon cells)
                 VStack(alignment: .trailing, spacing: 4) {
                     HStack(spacing: 4) {
-                        Text("Avg")
+                        Text("Avg today")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
-                        Text(engine.avgTps > 0 ? String(format: "%.1f t/s", engine.avgTps) : "—")
+                        Text(engine.avgTpsToday > 0 ? String(format: "%.1f t/s", engine.avgTpsToday) : "—")
                             .font(.system(size: 14, weight: .semibold).monospacedDigit())
                     }
                     HStack(spacing: 4) {
-                        Text("Calls")
+                        Text("Peak today")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
-                        Text(Engine.fmtInt(engine.recent.count))
+                        Text(engine.peakTpsToday > 0 ? String(format: "%.1f t/s", engine.peakTpsToday) : "—")
+                            .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                    }
+                    HStack(spacing: 4) {
+                        Text("Gen today")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                        Text(engine.genSecToday > 0 ? Engine.fmtDuration(engine.genSecToday) : "—")
                             .font(.system(size: 14, weight: .semibold).monospacedDigit())
                     }
                 }
@@ -626,14 +659,72 @@ struct OverviewView: View {
 
     private var statsCard: some View {
         AppCard {
-            LazyVGrid(columns: cardColumns, spacing: 10) {
+            LazyVGrid(columns: cardColumns, spacing: 8) {
                 StatCard(title: "Tokens today", value: Engine.fmtInt(engine.tokensToday))
                 StatCard(title: "Tokens (all)", value: Engine.fmtInt(engine.tokensAll))
                 StatCard(title: "Est. $ value", value: "$" + String(format: "%.2f", engine.valueUSD))
                 StatCard(title: "Calls today",
                          value: Engine.fmtInt(engine.recent.count))
+                topModelCell
+                contextCell
             }
         }
+    }
+
+    // Icon cell: top model used today. The full value (model id, tokens,
+    // share of today) is revealed on hover.
+    private var topModelCell: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "cpu")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(engine.topModelToday.isEmpty ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.blue))
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Top model today")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Text(engine.topModelToday.isEmpty ? "—" : Engine.shortModel(engine.topModelToday))
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .help(engine.topModelToday.isEmpty
+              ? "No calls today"
+              : engine.topModelToday + " · " + Engine.fmtInt(engine.topModelTokensToday)
+                + " tokens · " + topModelPctStr + "% of today")
+    }
+
+    private var topModelPctStr: String {
+        guard engine.tokensToday > 0 else { return "0" }
+        return String(Int((Double(engine.topModelTokensToday) / Double(engine.tokensToday) * 100).rounded()))
+    }
+
+    // Icon cell: loaded model's context window as a ring gauge.
+    // Ring shows loaded window / max window; hover has the exact numbers.
+    private var contextCell: some View {
+        HStack(spacing: 6) {
+            RingGauge(fraction: engine.contextFraction)
+                .frame(width: 18, height: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Context")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Text(engine.contextLoaded != nil
+                     ? Engine.fmtInt(engine.contextLoaded! / 1024) + "k"
+                     : "—")
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+            }
+            Spacer(minLength: 0)
+        }
+        .help(contextTooltip)
+    }
+
+    private var contextTooltip: String {
+        if let l = engine.contextLoaded, let m = engine.contextMax {
+            let pct = Int((Double(l) / Double(m) * 100).rounded())
+            return "Loaded window " + Engine.fmtInt(l / 1024) + "k of " + Engine.fmtInt(m / 1024) + "k max (" + String(pct) + ")"
+        }
+        return "No model loaded right now"
     }
 
     private var sparklineCard: some View {
@@ -669,7 +760,7 @@ struct OverviewView: View {
                 }
                 // Flexible height: absorbs layout pressure so the tab
                 // always fits the window without scrolling.
-                .frame(minHeight: 36, maxHeight: 70)
+                .frame(minHeight: 30, maxHeight: 70)
                 // No animation when the data / range changes: instant switch.
                 .transaction { $0.animation = nil }
             }
@@ -717,27 +808,42 @@ struct OverviewView: View {
                 Text("Recent calls")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.secondary)
-                ForEach(Array(engine.recent.prefix(4))) { c in
+                // Column headers — widths mirror the rows below so they line up.
+                HStack(spacing: 6) {
+                    Text("SPEED").frame(width: 58, alignment: .leading)
+                    Text("TOKENS").frame(width: 66, alignment: .leading)
+                    Text("MODEL").frame(maxWidth: .infinity, alignment: .leading)
+                    Text("DURATION").frame(width: 50, alignment: .leading)
+                    Text("TIME").frame(width: 38, alignment: .trailing)
+                }
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(.tertiary)
+                ForEach(Array(engine.recent.prefix(3))) { c in
                     HStack(spacing: 6) {
                         Text(String(format: "%.1f t/s", c.tps))
                             .font(.system(size: 12).monospacedDigit())
                             .foregroundStyle(.primary)
-                        Text("· " + Engine.fmtInt(c.tokens) + " tok")
+                            .frame(width: 58, alignment: .leading)
+                        Text(Engine.fmtInt(c.tokens) + " tok")
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
-                        Text("· " + Engine.shortModel(c.model))
+                            .lineLimit(1)
+                            .frame(width: 66, alignment: .leading)
+                        Text(Engine.shortModel(c.model))
                             .font(.system(size: 12))
                             .lineLimit(1)
-                        Text("· " + (c.gap > 0 && c.gap <= engine.scanner.config.maxGapSecondsForSpeed
-                                     ? Engine.fmtDuration(c.gap) : "—"))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(c.gap > 0 && c.gap <= engine.scanner.config.maxGapSecondsForSpeed
+                             ? Engine.fmtDuration(c.gap) : "—")
                             .font(.system(size: 12).monospacedDigit())
-                            .foregroundStyle(.tertiary)
-                        Spacer()
+                            .foregroundStyle(.secondary)
+                            .frame(width: 50, alignment: .leading)
                         Text(Engine.timeHM(c.ts))
                             .font(.system(size: 12))
                             .foregroundStyle(.tertiary)
+                            .frame(width: 38, alignment: .trailing)
                     }
-                    .padding(5)
+                    .padding(4)
                     .background(Color.gray.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
                 }
             }
@@ -782,11 +888,29 @@ struct StatCard: View {
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(.secondary)
             Text(value)
-                .font(.system(size: 16, weight: .semibold).monospacedDigit())
+                .font(.system(size: 15, weight: .semibold).monospacedDigit())
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+// Small ring gauge used for the context cell (loaded / max window).
+struct RingGauge: View {
+    let fraction: Double
+
+    var body: some View {
+        let f = min(1, max(0, fraction))
+        ZStack {
+            Circle()
+                .stroke(Color.gray.opacity(0.25), lineWidth: 3)
+            Circle()
+                .trim(from: 0, to: max(0.0001, f))
+                .stroke(f > 0 ? Color.blue : Color.gray.opacity(0.25),
+                        style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+        }
     }
 }
 

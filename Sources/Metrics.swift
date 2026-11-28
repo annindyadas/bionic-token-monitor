@@ -65,6 +65,9 @@ struct Stats {
     var totalGenSec = 0.0
     var estTokens = 0
     var tokensToday = 0
+    var genSecToday = 0.0
+    var peakTpsToday = 0.0
+    var modelTokensToday: [String: Int] = [:]
     var daily: [(day: Date, tokens: Int)] = []   // last 14 local days, oldest first
     var recent: [RecentCall] = []
     var latestCall: RecentCall?
@@ -340,6 +343,9 @@ final class Scanner {
         let cal = Calendar.current
         let todayStart = cal.startOfDay(for: Date())
         var tokensToday = 0
+        var genSecToday = 0.0
+        var peakTpsToday = 0.0
+        var modelTokensToday: [String: Int] = [:]
 
         for (_, m) in state.entries {
             totalCalls += 1
@@ -368,7 +374,15 @@ final class Scanner {
                dayStart >= todayStart.addingTimeInterval(-14 * 86400) {
                 let key = Int64(dayStart.timeIntervalSince1970)
                 dayBuckets[key] = (dayBuckets[key] ?? 0) + m.tokens
-                if dayStart == todayStart { tokensToday += m.tokens }
+                if dayStart == todayStart {
+                    tokensToday += m.tokens
+                    modelTokensToday[m.model, default: 0] += m.tokens
+                    if m.gapSec > 0 && m.gapSec <= config.maxGapSecondsForSpeed {
+                        genSecToday += m.gapSec
+                        let tps = Double(m.tokens) / m.gapSec
+                        if tps > peakTpsToday { peakTpsToday = tps }
+                    }
+                }
             }
 
             recent.append(RecentCall(
@@ -398,6 +412,9 @@ final class Scanner {
         s.totalGenSec = totalGenSec
         s.estTokens = estTokens
         s.tokensToday = tokensToday
+        s.genSecToday = genSecToday
+        s.peakTpsToday = peakTpsToday
+        s.modelTokensToday = modelTokensToday
         s.daily = daily
         s.recent = recent
         s.latestCall = recent.first
