@@ -11,7 +11,7 @@ heuristic fallback for models that ship none.
 
 ## Screenshot
 
-<img src="screenshot.png" alt="Token Monitor — Overview" width="360" />
+<img src="screenshot.png" alt="Bionic Token Monitor — Overview" width="360" />
 
 - Pure Swift + SwiftUI (`MenuBarExtra`) — no Python, no browser, no network beyond `127.0.0.1`
 - Reads Bionic session journals **read-only** — never writes to Bionic's data
@@ -37,15 +37,15 @@ heuristic fallback for models that ship none.
   fall back to the `chars/3.5` heuristic and are marked as estimates.
 - **Pricing editor** — per-model input/output $ per 1M tokens with a default
   price, searchable, add/edit/delete, auto-saved as you type.
-- **Settings** — start-at-login toggle, configurable global hotkey, data
-  export, Bionic root, models root, API base, sub-session inclusion, speed gap
-  threshold; auto-saved.
-- **About** — version and creator info.
+- **Settings** — start-at-login toggle, data export, Bionic root, models
+  root, API base, sub-session inclusion, speed gap threshold; auto-saved.
+- **About** — version, creator info, and the Check for Updates button.
 - **Start at login** — Settings toggle registers the app as a macOS login item
   (ServiceManagement); macOS handles any approval prompt.
-- **Global hotkey** — toggle the widget from anywhere with a configurable
-  shortcut (default ⌘⇧T); requires the Input Monitoring permission, which the
-  Settings card can open for you.
+- **In-app updates** — About tab → Check for Updates compares the running
+  version against `version.json` in this repo. If a newer release exists it
+  offers to download the latest release zip, replace the app in place
+  (login item and permissions survive the swap) and relaunch itself.
 - **Data export** — one-click JSON export of the current stats to the Desktop.
 - **CLI** — environment check, JSON dump, state reset, and a BPE self-test
   (see below).
@@ -86,24 +86,36 @@ heuristic fallback for models that ship none.
 ## Build & run
 
 ```sh
-./build.sh            # build TokenMonitor.app and launch it
-./build.sh --no-open  # build only
+./build.sh                 # build BionicTokenMonitor.app and launch it
+./build.sh --no-open       # build only
 ```
 
 The app runs in the menu bar (no Dock icon). Quit from the power icon at the
-top-right of the widget, or `pkill TokenMonitor`. The refresh icon next to it
-forces a full journal rescan.
+top-right of the widget, or `pkill BionicTokenMonitor`. The refresh icon next
+to it forces a full journal rescan.
 
-The binary is unsigned. On your own machine that's fine; if you copy the app to
-another Mac, Gatekeeper will ask — right-click → Open, or
-`xattr -dr com.apple.quarantine TokenMonitor.app`.
+The binary is ad-hoc codesigned (not notarized). On your own machine that's
+fine; if you copy the app to another Mac, Gatekeeper will ask — right-click →
+Open, or `xattr -dr com.apple.quarantine BionicTokenMonitor.app`.
+
+### Releasing a new version
+
+1. Bump `CFBundleShortVersionString` in `build.sh` (the app reads its version
+   from the bundle — no other code changes needed).
+2. Update `version.json` in the repo to the same version and push.
+3. Build, then zip the bundle:
+   `ditto -c -k --sequesterRsrc --keepParent BionicTokenMonitor.app BionicTokenMonitor.zip`
+4. `gh release create vX.Y.Z BionicTokenMonitor.zip --title "vX.Y.Z" --notes "..."`
+
+Existing users then see the new version in About → Check for Updates and can
+self-update in place.
 
 ## CLI
 
 The same binary doubles as a CLI tool:
 
 ```sh
-BIN=TokenMonitor.app/Contents/MacOS/TokenMonitor
+BIN=BionicTokenMonitor.app/Contents/MacOS/BionicTokenMonitor
 
 $BIN --doctor        # check Bionic root, journal layout, tokenizers, state
 $BIN --dump          # one scan + derived stats as JSON (validation/baselines)
@@ -150,7 +162,8 @@ fields optional, defaults in parentheses). Can also be overridden per launch via
   for comparing models, not for invoicing.
 - **Heuristic fallback** — models without `tokenizer.json` get `chars/3.5`
   counts and are marked as estimates in the UI.
-- **Unsigned binary** — Gatekeeper friction when distributing copies.
+- **Ad-hoc signed, not notarized** — Gatekeeper friction when distributing
+copies to other Macs.
 - **Live speed is sampled** — phase/speed come from a polling interval plus
   journal tail activity, not hard real-time signals.
 
@@ -167,6 +180,7 @@ Sources/
   Pricing.swift   config model + paths
   main.swift      CLI dispatch (--doctor/--selftest/--rescan/--dump) + app entry
 build.sh          swiftc build + .app bundle + Info.plist
+version.json      latest published version (read by the in-app update check)
 tools/            Python dev/verification scripts
 config.example.json
 corpus.sample.jsonl
