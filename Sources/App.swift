@@ -1646,7 +1646,9 @@ struct AboutView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Top content — compact, anchored to the top (no wasted space)
+            // v1.0.1: content block vertically centered in the tab
+            Spacer()
+
             VStack(spacing: 8) {
                 Image(systemName: "gauge.with.needle")
                     .font(.system(size: 40))
