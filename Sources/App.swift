@@ -77,22 +77,6 @@ final class Engine: ObservableObject {
     @Published var launchAtLoginEnabled = false
     @Published var launchAtLoginError: String?
     @Published var exportMsg: String?
-    @Published var shortcutKeyChar: String = "T" {
-        didSet {
-            guard oldValue != shortcutKeyChar else { return }
-            UserDefaults.standard.set(shortcutKeyChar, forKey: "tm.shortcutKeyChar")
-            setupShortcut()
-        }
-    }
-    @Published var shortcutModifier: String = "cmdShift" {
-        didSet {
-            guard oldValue != shortcutModifier else { return }
-            UserDefaults.standard.set(shortcutModifier, forKey: "tm.shortcutModifier")
-            setupShortcut()
-        }
-    }
-
-    private var keyMonitors: [Any] = []
 
     var scanner: Scanner
     private let api: LiveAPI
@@ -103,9 +87,6 @@ final class Engine: ObservableObject {
         let config = Config.load()
         self.scanner = Scanner(config: config)
         self.api = LiveAPI(base: config.apiBase)
-        let d = UserDefaults.standard
-        self.shortcutKeyChar = d.string(forKey: "tm.shortcutKeyChar") ?? "T"
-        self.shortcutModifier = d.string(forKey: "tm.shortcutModifier") ?? "cmdShift"
     }
 
     var statusText: String { phase.label }
@@ -114,7 +95,6 @@ final class Engine: ObservableObject {
         guard !started else { return }
         started = true
         refreshLaunchAtLogin()
-        setupShortcut()
         scanTick()
         // Every 1.5 s: incremental journal scan
         Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { _ in
@@ -236,8 +216,27 @@ final class Engine: ObservableObject {
 
         models = sortedModels
         allKnownModels = sortedModels
+        syncPricing()
         publishHeader()
         menuLabel = computeMenuLabel()
+    }
+
+    /// Auto-detect: make sure every model we know about (used or loaded)
+    /// has a pricing entry pre-filled with the default price, so the Model
+    /// Pricing list is never empty. Existing entries are never overwritten,
+    /// so user edits always win.
+    private func syncPricing() {
+        guard let dp = scanner.config.defaultPricing else { return }
+        var config = scanner.config
+        var changed = false
+        for m in allKnownModels where config.pricing[m.id] == nil {
+            config.pricing[m.id] = dp
+            changed = true
+        }
+        if changed {
+            Config.save(config)
+            scanner.config = config
+        }
     }
 
     private func publishHeader() {
@@ -304,57 +303,6 @@ final class Engine: ObservableObject {
             launchAtLoginError = error.localizedDescription
         }
         refreshLaunchAtLogin()
-    }
-
-    // MARK: global hotkey (toggles the widget window)
-
-    static let shortcutKeys: [String] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".map { String($0) }
-
-    static func flagsFor(_ m: String) -> NSEvent.ModifierFlags {
-        switch m {
-        case "cmdOpt": return [.command, .option]
-        case "cmdCtrl": return [.command, .control]
-        default: return [.command, .shift]
-        }
-    }
-
-    func setupShortcut() {
-        keyMonitors.forEach { NSEvent.removeMonitor($0) }
-        keyMonitors.removeAll()
-        let expectedMods = Engine.flagsFor(shortcutModifier)
-        let expectedChar = shortcutKeyChar.uppercased()
-        let matches: (NSEvent) -> Bool = { ev in
-            ev.modifierFlags.intersection([.command, .shift, .option, .control]) == expectedMods
-                && (ev.charactersIgnoringModifiers?.uppercased() ?? "") == expectedChar
-        }
-        keyMonitors.append(NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { ev in
-            if matches(ev) { self.toggleWindow() }
-        })
-        keyMonitors.append(NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
-            if matches(ev) {
-                self.toggleWindow()
-                return nil
-            }
-            return ev
-        })
-    }
-
-    func toggleWindow() {
-        // MenuBarExtra doesn't expose its NSStatusItem, so find the status bar
-        // window this process owns and click its button (toggles the window).
-        guard let window = NSApp.windows.first(where: { $0.className.contains("StatusBarWindow") }) else { return }
-        if let button = findStatusButton(in: window.contentView) {
-            button.performClick(nil)
-        }
-    }
-
-    private func findStatusButton(in view: NSView?) -> NSButton? {
-        guard let view else { return nil }
-        if let b = view as? NSButton { return b }
-        for sub in view.subviews {
-            if let b = findStatusButton(in: sub) { return b }
-        }
-        return nil
     }
 
     // MARK: data export
@@ -442,14 +390,26 @@ final class Engine: ObservableObject {
         guard ts > 0 else { return "—" }
         return dateFormatterFull.string(from: Date(timeIntervalSince1970: Double(ts) / 1000))
     }
+
+    static func fmtDuration(_ s: Double) -> String {
+        guard s > 0 else { return "—" }
+        let t = Int(s.rounded())
+        if t < 60 { return "\(t)s" }
+        if t < 3600 { return "\(t / 60)m \(t % 60)s" }
+        return "\(t / 3600)h \(t / 60 % 60)m"
+    }
 }
 // MARK: - App
 
 struct MenuBarLabel: View {
     @ObservedObject var engine: Engine
     var body: some View {
+        // The label view lives as long as the app does, so starting the
+        // engine here (idempotent) means the menu bar updates even when the
+        // widget window has never been opened (e.g. after auto-start at login).
         Text(engine.menuLabel)
             .help("Token Monitor · Tokens today: " + Engine.fmtInt(engine.tokensToday) + " · " + engine.phase.label)
+            .task { engine.start() }
     }
 }
 
@@ -768,6 +728,10 @@ struct OverviewView: View {
                         Text("· " + Engine.shortModel(c.model))
                             .font(.system(size: 12))
                             .lineLimit(1)
+                        Text("· " + (c.gap > 0 && c.gap <= engine.scanner.config.maxGapSecondsForSpeed
+                                     ? Engine.fmtDuration(c.gap) : "—"))
+                            .font(.system(size: 12).monospacedDigit())
+                            .foregroundStyle(.tertiary)
                         Spacer()
                         Text(Engine.timeHM(c.ts))
                             .font(.system(size: 12))
@@ -1069,7 +1033,6 @@ struct SettingsView: View {
                 defaultPricingCard
                 modelPricingCard
                 advancedCard
-                shortcutCard
                 actionsCard
             }
             .padding(12)
@@ -1095,10 +1058,7 @@ struct SettingsView: View {
     private var loginItemCard: some View {
         AppCard {
             VStack(alignment: .leading, spacing: 6) {
-                Toggle(isOn: Binding(
-                    get: { engine.launchAtLoginEnabled },
-                    set: { engine.setLaunchAtLogin($0) }
-                )) {
+                HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Start at Login")
                             .font(.system(size: 13, weight: .semibold))
@@ -1106,6 +1066,13 @@ struct SettingsView: View {
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                     }
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { engine.launchAtLoginEnabled },
+                        set: { engine.setLaunchAtLogin($0) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
                 }
                 if let err = engine.launchAtLoginError {
                     HStack(spacing: 6) {
@@ -1122,44 +1089,6 @@ struct SettingsView: View {
                         .buttonStyle(.link)
                     }
                 }
-            }
-        }
-    }
-
-    private var shortcutCard: some View {
-        AppCard {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Keyboard Shortcut")
-                    .font(.system(size: 13, weight: .semibold))
-                HStack {
-                    Text("Toggle widget with")
-                        .font(.system(size: 11))
-                    Spacer()
-                    Picker("", selection: $engine.shortcutModifier) {
-                        Text("⌘⇧ (Cmd+Shift)").tag("cmdShift")
-                        Text("⌘⌥ (Cmd+Opt)").tag("cmdOpt")
-                        Text("⌘⌃ (Cmd+Ctrl)").tag("cmdCtrl")
-                    }
-                    .labelsHidden()
-                    .frame(width: 130)
-                    Picker("", selection: $engine.shortcutKeyChar) {
-                        ForEach(Engine.shortcutKeys, id: \.self) { k in
-                            Text(k).tag(k)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 46)
-                }
-                Text("If the shortcut doesn't trigger, allow Token Monitor in System Settings → Privacy & Security → Input Monitoring.")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                Button("Open Input Monitoring Settings") {
-                    if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
-                        NSWorkspace.shared.open(u)
-                    }
-                }
-                .font(.system(size: 10))
-                .buttonStyle(.link)
             }
         }
     }
