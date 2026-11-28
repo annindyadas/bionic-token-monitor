@@ -3,8 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP="TokenMonitor.app"
-BIN="$APP/Contents/MacOS/TokenMonitor"
+APP="BionicTokenMonitor.app"
+BIN="$APP/Contents/MacOS/BionicTokenMonitor"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
@@ -44,11 +44,11 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
     <key>CFBundleIdentifier</key>
     <string>com.annindyadas.tokenmonitor</string>
     <key>CFBundleName</key>
-    <string>TokenMonitor</string>
+    <string>BionicTokenMonitor</string>
     <key>CFBundleDisplayName</key>
-    <string>Token Monitor</string>
+    <string>Bionic Token Monitor</string>
     <key>CFBundleExecutable</key>
-    <string>TokenMonitor</string>
+    <string>BionicTokenMonitor</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -68,4 +68,11 @@ EOF
 echo "Built $BIN"
 if [ "${1:-}" != "--no-open" ]; then
     open "$APP"
+fi
+
+# Update login item if it was registered under the old name
+if [ -d ~/Library/LoginItems/TokenMonitor.app ]; then
+    rm -rf ~/Library/LoginItems/TokenMonitor.app
+    cp -R "$APP" ~/Library/LoginItems/
+    echo "Updated login item to $APP"
 fi
