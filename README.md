@@ -20,7 +20,8 @@ heuristic fallback for models that ship none.
   range switcher, and the last few calls with per-call speed.
 - **Live status** — menu-bar label + in-app phase indicator
   (Generating / Tool running / Idle) driven by the Bionic local API and the
-  journal's activity gaps.
+  journal's activity gaps. When idle for more than a minute the menu bar shows
+  `● idle` instead of a stale speed number.
 - **Models** — one accordion per model you have used, sorted by recent use:
   call count, total tokens, average speed, estimated $, tools used, first/last
   used. New models appear automatically as you use them.
@@ -29,9 +30,16 @@ heuristic fallback for models that ship none.
   fall back to the `chars/3.5` heuristic and are marked as estimates.
 - **Pricing editor** — per-model input/output $ per 1M tokens with a default
   price, searchable, add/edit/delete, auto-saved as you type.
-- **Settings** — Bionic root, models root, API base, sub-session inclusion,
-  speed gap threshold; auto-saved.
+- **Settings** — start-at-login toggle, configurable global hotkey, data
+  export, Bionic root, models root, API base, sub-session inclusion, speed gap
+  threshold; auto-saved.
 - **About** — version and creator info.
+- **Start at login** — Settings toggle registers the app as a macOS login item
+  (ServiceManagement); macOS handles any approval prompt.
+- **Global hotkey** — toggle the widget from anywhere with a configurable
+  shortcut (default ⌘⇧T); requires the Input Monitoring permission, which the
+  Settings card can open for you.
+- **Data export** — one-click JSON export of the current stats to the Desktop.
 - **CLI** — environment check, JSON dump, state reset, and a BPE self-test
   (see below).
 

@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import Charts
+import ServiceManagement
 
 // MARK: - View models
 
@@ -72,6 +73,26 @@ final class Engine: ObservableObject {
     @Published var fatalError: String?
     @Published var tab = 0
     @Published var pulsing = false
+    @Published var lastCallTs: Int64 = 0
+    @Published var launchAtLoginEnabled = false
+    @Published var launchAtLoginError: String?
+    @Published var exportMsg: String?
+    @Published var shortcutKeyChar: String = "T" {
+        didSet {
+            guard oldValue != shortcutKeyChar else { return }
+            UserDefaults.standard.set(shortcutKeyChar, forKey: "tm.shortcutKeyChar")
+            setupShortcut()
+        }
+    }
+    @Published var shortcutModifier: String = "cmdShift" {
+        didSet {
+            guard oldValue != shortcutModifier else { return }
+            UserDefaults.standard.set(shortcutModifier, forKey: "tm.shortcutModifier")
+            setupShortcut()
+        }
+    }
+
+    private var keyMonitors: [Any] = []
 
     var scanner: Scanner
     private let api: LiveAPI
@@ -82,6 +103,9 @@ final class Engine: ObservableObject {
         let config = Config.load()
         self.scanner = Scanner(config: config)
         self.api = LiveAPI(base: config.apiBase)
+        let d = UserDefaults.standard
+        self.shortcutKeyChar = d.string(forKey: "tm.shortcutKeyChar") ?? "T"
+        self.shortcutModifier = d.string(forKey: "tm.shortcutModifier") ?? "cmdShift"
     }
 
     var statusText: String { phase.label }
@@ -89,6 +113,8 @@ final class Engine: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
+        refreshLaunchAtLogin()
+        setupShortcut()
         scanTick()
         // Every 1.5 s: incremental journal scan
         Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { _ in
@@ -138,6 +164,7 @@ final class Engine: ObservableObject {
         daily = r.stats.daily
         recent = r.stats.recent
         phase = r.phase
+        lastCallTs = r.stats.latestCall?.ts ?? 0
         tokenizerBadge = r.stats.estTokens == 0 ? "exact" : "~est."
 
         if let l = r.stats.latestCall, l.gap > 0 {
@@ -241,11 +268,138 @@ final class Engine: ObservableObject {
 
     private func computeMenuLabel() -> String {
         guard hasData else { return "○" }
-        let num = currentTps > 0 ? String(format: "%.1f t/s", currentTps) : "—"
+        // When idle and the last call is more than 60 s old, show "idle"
+        // instead of a stale speed number.
+        let idleStale = phase == .idle && lastCallTs > 0
+            && (Date().timeIntervalSince1970 * 1000 - Double(lastCallTs)) / 1000 > 60
+        let num: String
+        if currentTps > 0 && !idleStale {
+            num = String(format: "%.1f t/s", currentTps)
+        } else {
+            num = idleStale ? "idle" : "—"
+        }
         switch phase {
         case .generating: return "⚡︎ " + num
         case .toolRunning: return "⚙︎ " + num
         case .idle: return "● " + num
+        }
+    }
+
+    // MARK: launch at login
+
+    func refreshLaunchAtLogin() {
+        launchAtLoginEnabled = SMAppService.mainApp.status == .enabled
+    }
+
+    func setLaunchAtLogin(_ on: Bool) {
+        launchAtLoginError = nil
+        do {
+            let svc = SMAppService.mainApp
+            if on {
+                if svc.status != .enabled { try svc.register() }
+            } else if svc.status == .enabled {
+                try svc.unregister()
+            }
+        } catch {
+            launchAtLoginError = error.localizedDescription
+        }
+        refreshLaunchAtLogin()
+    }
+
+    // MARK: global hotkey (toggles the widget window)
+
+    static let shortcutKeys: [String] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".map { String($0) }
+
+    static func flagsFor(_ m: String) -> NSEvent.ModifierFlags {
+        switch m {
+        case "cmdOpt": return [.command, .option]
+        case "cmdCtrl": return [.command, .control]
+        default: return [.command, .shift]
+        }
+    }
+
+    func setupShortcut() {
+        keyMonitors.forEach { NSEvent.removeMonitor($0) }
+        keyMonitors.removeAll()
+        let expectedMods = Engine.flagsFor(shortcutModifier)
+        let expectedChar = shortcutKeyChar.uppercased()
+        let matches: (NSEvent) -> Bool = { ev in
+            ev.modifierFlags.intersection([.command, .shift, .option, .control]) == expectedMods
+                && (ev.charactersIgnoringModifiers?.uppercased() ?? "") == expectedChar
+        }
+        keyMonitors.append(NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { ev in
+            if matches(ev) { self.toggleWindow() }
+        })
+        keyMonitors.append(NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
+            if matches(ev) {
+                self.toggleWindow()
+                return nil
+            }
+            return ev
+        })
+    }
+
+    func toggleWindow() {
+        // MenuBarExtra doesn't expose its NSStatusItem, so find the status bar
+        // window this process owns and click its button (toggles the window).
+        guard let window = NSApp.windows.first(where: { $0.className.contains("StatusBarWindow") }) else { return }
+        if let button = findStatusButton(in: window.contentView) {
+            button.performClick(nil)
+        }
+    }
+
+    private func findStatusButton(in view: NSView?) -> NSButton? {
+        guard let view else { return nil }
+        if let b = view as? NSButton { return b }
+        for sub in view.subviews {
+            if let b = findStatusButton(in: sub) { return b }
+        }
+        return nil
+    }
+
+    // MARK: data export
+
+    func exportData() {
+        let now = Date()
+        let iso = ISO8601DateFormatter()
+        let stats: [String: Any] = [
+            "app": "Token Monitor",
+            "version": "2.1.0",
+            "exportedAt": iso.string(from: now),
+            "tokensToday": tokensToday,
+            "tokensAll": tokensAll,
+            "estValueUSD": valueUSD,
+            "avgTps": avgTps,
+            "phase": phase.rawValue,
+            "daily": daily.map { ["day": iso.string(from: $0.day), "tokens": $0.tokens] },
+            "recentCalls": recent.map { ["ts": $0.ts, "model": $0.model, "tokens": $0.tokens, "tps": $0.tps] },
+            "byModel": models.map { m -> [String: Any] in
+                ["id": m.id,
+                 "calls": m.calls,
+                 "tokens": m.tokens,
+                 "reasoningTokens": m.reasoningTokens,
+                 "avgTps": m.avgTps,
+                 "estValueUSD": m.valueUSD,
+                 "firstTs": m.firstTs,
+                 "lastTs": m.lastCallTs,
+                 "topTools": m.topTools.map { "\($0.name):\($0.count)" }]
+            }
+        ]
+        do {
+            let json = try JSONSerialization.data(withJSONObject: stats, options: [.prettyPrinted])
+            let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSHomeDirectory())
+            let f = DateFormatter()
+            f.dateFormat = "yyyyMMdd-HHmmss"
+            let url = desktop.appendingPathComponent("token-monitor-" + f.string(from: now) + ".json")
+            try json.write(to: url)
+            exportMsg = "Exported: " + url.lastPathComponent
+        } catch {
+            exportMsg = "Export failed: " + error.localizedDescription
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            self.exportMsg = nil
         }
     }
 
@@ -295,6 +449,7 @@ struct MenuBarLabel: View {
     @ObservedObject var engine: Engine
     var body: some View {
         Text(engine.menuLabel)
+            .help("Token Monitor · Tokens today: " + Engine.fmtInt(engine.tokensToday) + " · " + engine.phase.label)
     }
 }
 
@@ -831,28 +986,6 @@ struct ModelAccordion: View {
                 }
             }
             
-            // Thinking fraction bar
-            if model.hasUsage && model.thinkingPct > 0 {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("Thinking")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text(String(model.thinkingPct) + "%")
-                            .font(.system(size: 11).monospacedDigit())
-                    }
-                    GeometryReader { g in
-                        ZStack(alignment: .leading) {
-                            RoundedRectangle(cornerRadius: 2).fill(.quaternary)
-                            RoundedRectangle(cornerRadius: 2)
-                                .fill(.tint)
-                                .frame(width: g.size.width * model.thinkingFraction)
-                        }
-                    }
-                    .frame(height: 5)
-                }
-            }
             
             // Dates
             if model.hasUsage {
@@ -872,16 +1005,6 @@ struct ModelAccordion: View {
                     .lineLimit(2)
             }
             
-            // Context & quantization
-            HStack {
-                if model.maxContextLength != nil {
-                    detailRow("Context", Engine.fmtInt(model.maxContextLength! / 1024) + "k")
-                }
-                if let q = model.quantization {
-                    detailRow("Quantization", q)
-                }
-                Spacer()
-            }
         }
     }
     
@@ -942,9 +1065,11 @@ struct SettingsView: View {
         // so the card stack can exceed the window height.
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
+                loginItemCard
                 defaultPricingCard
                 modelPricingCard
                 advancedCard
+                shortcutCard
                 actionsCard
             }
             .padding(12)
@@ -963,6 +1088,78 @@ struct SettingsView: View {
                 if let mp = engine.scanner.config.pricing[id] {
                     EditModelSheet(engine: engine, modelId: id, inputPrice: mp.inputPerM, outputPrice: mp.outputPerM)
                 }
+            }
+        }
+    }
+
+    private var loginItemCard: some View {
+        AppCard {
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle(isOn: Binding(
+                    get: { engine.launchAtLoginEnabled },
+                    set: { engine.setLaunchAtLogin($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Start at Login")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("Launch Token Monitor when your Mac starts")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if let err = engine.launchAtLoginError {
+                    HStack(spacing: 6) {
+                        Text(err)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.orange)
+                            .lineLimit(2)
+                        Button("Open Login Items") {
+                            if let u = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension") {
+                                NSWorkspace.shared.open(u)
+                            }
+                        }
+                        .font(.system(size: 10))
+                        .buttonStyle(.link)
+                    }
+                }
+            }
+        }
+    }
+
+    private var shortcutCard: some View {
+        AppCard {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Keyboard Shortcut")
+                    .font(.system(size: 13, weight: .semibold))
+                HStack {
+                    Text("Toggle widget with")
+                        .font(.system(size: 11))
+                    Spacer()
+                    Picker("", selection: $engine.shortcutModifier) {
+                        Text("⌘⇧ (Cmd+Shift)").tag("cmdShift")
+                        Text("⌘⌥ (Cmd+Opt)").tag("cmdOpt")
+                        Text("⌘⌃ (Cmd+Ctrl)").tag("cmdCtrl")
+                    }
+                    .labelsHidden()
+                    .frame(width: 130)
+                    Picker("", selection: $engine.shortcutKeyChar) {
+                        ForEach(Engine.shortcutKeys, id: \.self) { k in
+                            Text(k).tag(k)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 46)
+                }
+                Text("If the shortcut doesn't trigger, allow Token Monitor in System Settings → Privacy & Security → Input Monitoring.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                Button("Open Input Monitoring Settings") {
+                    if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+                        NSWorkspace.shared.open(u)
+                    }
+                }
+                .font(.system(size: 10))
+                .buttonStyle(.link)
             }
         }
     }
@@ -1071,6 +1268,15 @@ struct SettingsView: View {
                         .frame(maxWidth: .infinity)
                     Button("Open Config File") { engine.openConfig() }
                         .frame(maxWidth: .infinity)
+                    Button("Export Data (JSON → Desktop)") { engine.exportData() }
+                        .frame(maxWidth: .infinity)
+                    if let msg = engine.exportMsg {
+                        Text(msg)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.green)
+                            .lineLimit(2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
             }
         }
@@ -1253,7 +1459,7 @@ struct AboutView: View {
                 .fontWeight(.bold)
             
             // Version
-            Text("Version 2.0.0")
+            Text("Version 2.1.0")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             

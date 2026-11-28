@@ -30,7 +30,11 @@ swiftc -O -target arm64-apple-macosx13.0 \
     Sources/main.swift \
     -o "$BIN" \
     -Xcc -fmodule-map-file="$(pwd)/build-tmp/sqlite3.modulemap" \
-    -framework SwiftUI -framework AppKit -lsqlite3
+    -framework SwiftUI -framework AppKit -framework ServiceManagement -lsqlite3
+
+# Ad-hoc code signing: gives the app a stable local identity so macOS can
+# manage it as a login item and persist privacy permissions across launches.
+codesign --force --sign - "$BIN"
 
 cat > "$APP/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -48,9 +52,9 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.0.0</string>
+    <string>2.1.0</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
