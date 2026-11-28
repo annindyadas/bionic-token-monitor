@@ -585,7 +585,7 @@ struct OverviewView: View {
     @ObservedObject var engine: Engine
     @StateObject private var timeRangeState = TimeRangeState()
 
-    private let cardColumns = [GridItem(.flexible()), GridItem(.flexible())]
+    private let cardColumns = [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())]
 
     var body: some View {
         VStack(spacing: 0) {
@@ -613,8 +613,12 @@ struct OverviewView: View {
     private var heroRow: some View {
         AppCard {
             HStack(spacing: 16) {
-                // Left: hero metric
-                VStack(alignment: .leading, spacing: 4) {
+                // Left: hero metric (current speed)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("current speed")
+                        .font(.system(size: 9, weight: .semibold))
+                        .textCase(.uppercase)
+                        .foregroundStyle(.tertiary)
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(engine.currentTps, format: .number.precision(.fractionLength(1)))
                             .font(.system(size: 40, weight: .bold, design: .rounded).monospacedDigit())
@@ -629,24 +633,28 @@ struct OverviewView: View {
                 
                 Spacer()
                 
-                // Right: today's secondary metrics (#2 top model + #3 context live in the stats card as icon cells)
+                // Right: common "Today" header + three today metrics
                 VStack(alignment: .trailing, spacing: 4) {
+                    Text("today")
+                        .font(.system(size: 9, weight: .semibold))
+                        .textCase(.uppercase)
+                        .foregroundStyle(.tertiary)
                     HStack(spacing: 4) {
-                        Text("Avg today")
+                        Text("Avg speed")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                         Text(engine.avgTpsToday > 0 ? String(format: "%.1f t/s", engine.avgTpsToday) : "—")
                             .font(.system(size: 14, weight: .semibold).monospacedDigit())
                     }
                     HStack(spacing: 4) {
-                        Text("Peak today")
+                        Text("Peak speed")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                         Text(engine.peakTpsToday > 0 ? String(format: "%.1f t/s", engine.peakTpsToday) : "—")
                             .font(.system(size: 14, weight: .semibold).monospacedDigit())
                     }
                     HStack(spacing: 4) {
-                        Text("Gen today")
+                        Text("Run time")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                         Text(engine.genSecToday > 0 ? Engine.fmtDuration(engine.genSecToday) : "—")
@@ -660,11 +668,12 @@ struct OverviewView: View {
     private var statsCard: some View {
         AppCard {
             LazyVGrid(columns: cardColumns, spacing: 8) {
-                StatCard(title: "Tokens today", value: Engine.fmtInt(engine.tokensToday))
-                StatCard(title: "Tokens (all)", value: Engine.fmtInt(engine.tokensAll))
-                StatCard(title: "Est. $ value", value: "$" + String(format: "%.2f", engine.valueUSD))
+                StatCard(title: "Tokens today", value: Engine.fmtInt(engine.tokensToday), icon: "number")
+                StatCard(title: "Tokens (all)", value: Engine.fmtInt(engine.tokensAll), icon: "square.stack.3d.up")
+                StatCard(title: "Est. $ value", value: "$" + String(format: "%.2f", engine.valueUSD), icon: "dollarsign.circle")
                 StatCard(title: "Calls today",
-                         value: Engine.fmtInt(engine.recent.count))
+                         value: Engine.fmtInt(engine.recent.count),
+                         icon: "text.bubble")
                 topModelCell
                 contextCell
             }
@@ -674,20 +683,22 @@ struct OverviewView: View {
     // Icon cell: top model used today. The full value (model id, tokens,
     // share of today) is revealed on hover.
     private var topModelCell: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "cpu")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(engine.topModelToday.isEmpty ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.blue))
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Top model today")
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                Image(systemName: "cpu")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(engine.topModelToday.isEmpty ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.blue))
+                    .frame(width: 12, alignment: .center)
+                Text("Top model")
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.secondary)
-                Text(engine.topModelToday.isEmpty ? "—" : Engine.shortModel(engine.topModelToday))
-                    .font(.system(size: 11, weight: .semibold))
-                    .lineLimit(1)
             }
-            Spacer(minLength: 0)
+            Text(engine.topModelToday.isEmpty ? "—" : Engine.shortModel(engine.topModelToday))
+                .font(.system(size: 11, weight: .semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .help(engine.topModelToday.isEmpty
               ? "No calls today"
               : engine.topModelToday + " · " + Engine.fmtInt(engine.topModelTokensToday)
@@ -702,20 +713,20 @@ struct OverviewView: View {
     // Icon cell: loaded model's context window as a ring gauge.
     // Ring shows loaded window / max window; hover has the exact numbers.
     private var contextCell: some View {
-        HStack(spacing: 6) {
-            RingGauge(fraction: engine.contextFraction)
-                .frame(width: 18, height: 18)
-            VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                RingGauge(fraction: engine.contextFraction)
+                    .frame(width: 12, height: 12)
                 Text("Context")
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.secondary)
-                Text(engine.contextLoaded != nil
-                     ? Engine.fmtInt(engine.contextLoaded! / 1024) + "k"
-                     : "—")
-                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
             }
-            Spacer(minLength: 0)
+            Text(engine.contextLoaded != nil
+                 ? Engine.fmtInt(engine.contextLoaded! / 1024) + "k"
+                 : "—")
+                .font(.system(size: 11, weight: .semibold).monospacedDigit())
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .help(contextTooltip)
     }
 
@@ -881,12 +892,23 @@ struct OverviewView: View {
 struct StatCard: View {
     let title: String
     let value: String
+    var icon: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 12, alignment: .center)
+                }
+                Text(title)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
             Text(value)
                 .font(.system(size: 15, weight: .semibold).monospacedDigit())
                 .lineLimit(1)
