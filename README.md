@@ -1,4 +1,4 @@
-# Token Monitor
+# Bionic Token Monitor
 
 Native macOS menu-bar widget for **[LM Studio Bionic](https://bionic.lmstudio.com)** — the local-LLM agent harness.
 It tracks your token metrics in real time: current and average generation speed

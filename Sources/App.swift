@@ -337,8 +337,8 @@ final class Engine: ObservableObject {
         let now = Date()
         let iso = ISO8601DateFormatter()
         let stats: [String: Any] = [
-            "app": "Token Monitor",
-            "version": "2.1.0",
+            "app": "Bionic Token Monitor",
+            "version": (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.0.0",
             "exportedAt": iso.string(from: now),
             "tokensToday": tokensToday,
             "tokensAll": tokensAll,
@@ -434,7 +434,7 @@ struct MenuBarLabel: View {
         // engine here (idempotent) means the menu bar updates even when the
         // widget window has never been opened (e.g. after auto-start at login).
         Text(engine.menuLabel)
-            .help("Token Monitor · Tokens today: " + Engine.fmtInt(engine.tokensToday) + " · " + engine.phase.label)
+            .help("Bionic Token Monitor · Tokens today: " + Engine.fmtInt(engine.tokensToday) + " · " + engine.phase.label)
             .task { engine.start() }
     }
 }
@@ -484,7 +484,7 @@ struct ContentView: View {
                 TabIconButton(systemName: "arrow.clockwise", help: "Recalculate all metrics") {
                     engine.rescan()
                 }
-                TabIconButton(systemName: "power", help: "Quit Token Monitor") {
+                TabIconButton(systemName: "power", help: "Quit Bionic Token Monitor") {
                     NSApplication.shared.terminate(nil)
                 }
             }
@@ -1208,7 +1208,7 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text("Start at Login")
                             .font(.system(size: 13, weight: .semibold))
-                        Text("Launch Token Monitor when your Mac starts")
+                        Text("Launch Bionic Token Monitor when your Mac starts")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                     }
@@ -1513,13 +1513,15 @@ struct EditModelSheet: View {
     }
 }
 
-// MARK: - About View
 
-struct AboutView: View {
-    @ObservedObject var engine: Engine
-    @State private var updateState: UpdateState = .idle
-    
-    enum UpdateState {
+// MARK: - Update Controller
+//
+// Plain ObservableObject (no @State — the SwiftUIMacros plugin is unavailable
+// in this swiftc build; @StateObject + ObservableObject is the established
+// pattern in this project).
+
+final class UpdateController: ObservableObject {
+    enum State {
         case idle
         case checking
         case latest
@@ -1528,28 +1530,138 @@ struct AboutView: View {
         case error(String)
     }
 
+    @Published var state: State = .idle
+
+    var currentVersion: String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.0.0"
+    }
+
+    private let versionURL = URL(string: "https://raw.githubusercontent.com/annindyadas/token-monitor/main/version.json")!
+    private let downloadURL = URL(string: "https://github.com/annindyadas/token-monitor/releases/latest/download/BionicTokenMonitor.zip")!
+
+    func checkForUpdates() {
+        state = .checking
+        URLSession.shared.dataTask(with: versionURL) { [weak self] data, _, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let error {
+                    self.state = .error(error.localizedDescription)
+                    return
+                }
+                guard let data,
+                      let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                      let remote = json["version"] as? String, !remote.isEmpty else {
+                    self.state = .error("Unable to fetch the latest version")
+                    return
+                }
+                if self.compareVersions(self.currentVersion, remote) < 0 {
+                    self.state = .available(remote)
+                } else {
+                    self.state = .latest
+                }
+            }
+        }.resume()
+    }
+
+    func downloadAndInstall() {
+        state = .downloading
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory
+            .appendingPathComponent("BionicTokenMonitor-Update-" + UUID().uuidString)
+        try? fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+        URLSession.shared.downloadTask(with: downloadURL) { [weak self] tempURL, _, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let error {
+                    self.state = .error(error.localizedDescription)
+                    try? fm.removeItem(at: tempDir)
+                    return
+                }
+                guard let tempURL else {
+                    self.state = .error("Download failed")
+                    try? fm.removeItem(at: tempDir)
+                    return
+                }
+                do {
+                    let zipPath = tempDir.appendingPathComponent("update.zip")
+                    try fm.moveItem(at: tempURL, to: zipPath)
+
+                    let task = Process()
+                    task.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                    task.arguments = ["-x", "-k", zipPath.path, tempDir.path]
+                    try task.run()
+                    task.waitUntilExit()
+                    guard task.terminationStatus == 0 else {
+                        self.state = .error("Failed to extract the update archive")
+                        try? fm.removeItem(at: tempDir)
+                        return
+                    }
+
+                    let items = try fm.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil)
+                    guard let appURL = items.first(where: { $0.pathExtension == "app" }) else {
+                        self.state = .error("Could not find the .app bundle in the download")
+                        try? fm.removeItem(at: tempDir)
+                        return
+                    }
+
+                    // Replace the running app in place (keeps login item and
+                    // permission paths valid), then relaunch it.
+                    let target = URL(fileURLWithPath: Bundle.main.bundlePath)
+                    try fm.removeItem(at: target)
+                    try fm.moveItem(at: appURL, to: target)
+
+                    let relauncher = Process()
+                    relauncher.executableURL = URL(fileURLWithPath: "/bin/sh")
+                    relauncher.arguments = ["-c", "sleep 1 && open \"\(target.path)\""]
+                    try relauncher.run()
+                    NSApplication.shared.terminate(nil)
+                } catch {
+                    self.state = .error(error.localizedDescription)
+                    try? fm.removeItem(at: tempDir)
+                }
+            }
+        }.resume()
+    }
+
+    /// Returns < 0 if a < b, 0 if equal, > 0 if a > b.
+    private func compareVersions(_ a: String, _ b: String) -> Int {
+        let pa = a.split(separator: ".").compactMap { Int($0) }
+        let pb = b.split(separator: ".").compactMap { Int($0) }
+        let n = max(pa.count, pb.count)
+        for i in 0..<n {
+            let va = i < pa.count ? pa[i] : 0
+            let vb = i < pb.count ? pb[i] : 0
+            if va != vb { return va < vb ? -1 : 1 }
+        }
+        return 0
+    }
+}
+
+// MARK: - About View
+
+struct AboutView: View {
+    @ObservedObject var engine: Engine
+    @StateObject private var updates = UpdateController()
+
     var body: some View {
         VStack(spacing: 0) {
-            // Top content — compact, no wasted space
+            // Top content — compact, anchored to the top (no wasted space)
             VStack(spacing: 8) {
-                // Logo/Icon
                 Image(systemName: "gauge.with.needle")
                     .font(.system(size: 40))
                     .foregroundStyle(.blue)
-                
-                // App name
+
                 Text("Bionic Token Monitor")
                     .font(.title2)
                     .fontWeight(.bold)
-                
-                // Version
-                Text("Version 2.1.0")
+
+                Text("Version " + updates.currentVersion)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                
+
                 Divider()
-                
-                // Creator info
+
                 VStack(spacing: 4) {
                     Text("Created by")
                         .font(.system(size: 10))
@@ -1561,17 +1673,15 @@ struct AboutView: View {
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                 }
-                
+
                 Divider()
-                
-                // Description
+
                 Text("A macOS menu bar widget for tracking LLM token metrics from your Bionic AI harness. Monitor token usage, speed, costs, and model performance in real-time.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 16)
-                
-                // Tech stack
+
                 VStack(spacing: 2) {
                     Text("Built with SwiftUI")
                         .font(.system(size: 10))
@@ -1582,175 +1692,66 @@ struct AboutView: View {
                 }
             }
             .padding(16)
-            
+
             Spacer()
-            
-            // Bottom — update button
-            VStack(spacing: 8) {
-                if updateState == .idle {
-                    Button("Check for Updates") {
-                        checkForUpdates()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.regular)
-                } else if updateState == .checking {
-                    ProgressView("Checking…")
-                        .progressViewStyle(.circular)
-                } else if updateState == .latest {
-                    Text("You're on the latest version")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                } else if case .available(let version) = updateState {
-                    VStack(spacing: 8) {
-                        Text("Update available")
-                            .font(.headline)
-                        Text("Version \(version) is ready. Click Update to download and install.")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                        HStack(spacing: 8) {
-                            Button("Update") {
-                                downloadAndInstall(version)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            Button("Cancel") {
-                                updateState = .idle
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                    }
-                } else if updateState == .downloading {
-                    ProgressView("Downloading update…")
-                        .progressViewStyle(.circular)
-                } else if case .error(let msg) = updateState {
-                    VStack(spacing: 8) {
-                        Text("Update check failed")
-                            .font(.headline)
-                            .foregroundStyle(.red)
-                        Text(msg)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                        Button("Try Again") {
-                            updateState = .idle
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                }
-            }
-            .padding(.horizontal, 20)
-            .padding(.bottom, 16)
+
+            // Bottom — update check
+            updateSection
+                .padding(.horizontal, 20)
+                .padding(.bottom, 16)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
-    
-    // MARK: - Update check
-    
-    private func checkForUpdates() {
-        updateState = .checking
-        let url = URL(string: "https://raw.githubusercontent.com/annindyadas/token-monitor/main/version.json")!
-        URLSession.shared.dataTask(with: url) { data, response, error in
-            DispatchQueue.main.async {
-                if let error {
-                    updateState = .error(error.localizedDescription)
-                    return
-                }
-                guard let data else {
-                    updateState = .error("Unable to reach update server")
-                    return
-                }
-                do {
-                    let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-                    let remoteVersion = json?["version"] as? String ?? ""
-                    if remoteVersion.isEmpty {
-                        updateState = .error("Invalid version response")
-                        return
-                    }
-                    if let cmp = compareVersions("2.1.0", remoteVersion), cmp < 0 {
-                        updateState = .available(remoteVersion)
-                    } else {
-                        updateState = .latest
-                    }
-                } catch {
-                    updateState = .error(error.localizedDescription)
+
+    @ViewBuilder
+    private var updateSection: some View {
+        switch updates.state {
+        case .idle:
+            Button("Check for Updates") {
+                updates.checkForUpdates()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.regular)
+
+        case .checking:
+            ProgressView("Checking…")
+
+        case .latest:
+            Text("You're on the latest version")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+
+        case .available(let version):
+            VStack(spacing: 8) {
+                Text("Update available")
+                    .font(.headline)
+                Text("Version \(version) is ready. Click Update to download and install.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                HStack(spacing: 8) {
+                    Button("Update") { updates.downloadAndInstall() }
+                        .buttonStyle(.borderedProminent)
+                    Button("Cancel") { updates.state = .idle }
+                        .buttonStyle(.bordered)
                 }
             }
-        }.resume()
-    }
-    
-    private func downloadAndInstall(_ version: String) {
-        updateState = .downloading
-        // Download the latest release zip from GitHub
-        let url = URL(string: "https://github.com/annindyadas/token-monitor/releases/latest/download/BionicTokenMonitor.zip")!
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("BionicTokenMonitor-Update")
-        try? FileManager.default.removeItem(at: tempDir)
-        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        
-        URLSession.shared.downloadTask(with: url) { tempURL, response, error in
-            DispatchQueue.main.async {
-                if let error {
-                    updateState = .error(error.localizedDescription)
-                    return
-                }
-                guard let tempURL else {
-                    updateState = .error("Download failed")
-                    return
-                }
-                // Extract zip
-                let zipPath = tempDir.appendingPathComponent("update.zip")
-                try? FileManager.default.moveItem(at: tempURL, to: zipPath)
-                // Use ditto to unzip
-                let task = Process()
-                task.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-                task.arguments = ["-x", "-k", zipPath.path, tempDir.path]
-                try? task.run()
-                task.waitUntilExit()
-                
-                // Find the .app inside
-                let appDir = tempDir.appendingPathComponent("BionicTokenMonitor.app")
-                if !FileManager.default.fileExists(atPath: appDir.path) {
-                    // Try direct
-                    let items = try? FileManager.default.contentsOfDirectory(atPath: tempDir.path)
-                    for item in items ?? [] {
-                        if item.hasSuffix(".app") {
-                            let src = tempDir.appendingPathComponent(item)
-                            if FileManager.default.fileExists(atPath: src.path) {
-                                // Replace
-                                let dest = URL(fileURLWithPath: "/Applications/BionicTokenMonitor.app")
-                                try? FileManager.default.removeItem(at: dest)
-                                try? FileManager.default.moveItem(at: src, to: dest)
-                                // Quit and relaunch
-                                NSApplication.shared.terminate(nil)
-                                // Relaunch
-                                NSWorkspace.shared.launchApplication("/Applications/BionicTokenMonitor.app")
-                                return
-                            }
-                        }
-                    }
-                    updateState = .error("Could not find .app in downloaded bundle")
-                    return
-                }
-                // Replace
-                let dest = URL(fileURLWithPath: "/Applications/BionicTokenMonitor.app")
-                try? FileManager.default.removeItem(at: dest)
-                try? FileManager.default.moveItem(at: appDir, to: dest)
-                NSApplication.shared.terminate(nil)
-                NSWorkspace.shared.launchApplication("/Applications/BionicTokenMonitor.app")
+
+        case .downloading:
+            ProgressView("Downloading update…")
+
+        case .error(let msg):
+            VStack(spacing: 8) {
+                Text("Update check failed")
+                    .font(.headline)
+                    .foregroundStyle(.red)
+                Text(msg)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                Button("Try Again") { updates.state = .idle }
+                    .buttonStyle(.bordered)
             }
-        }.resume()
-    }
-    
-    // Compare two version strings: returns <0 if a < b, 0 if equal, >0 if a > b
-    private func compareVersions(_ a: String, _ b: String) -> Int {
-        let partsA = a.split(separator: ".").map { Int($0) ?? 0 }
-        let partsB = b.split(separator: ".").map { Int($0) ?? 0 }
-        let maxLen = max(partsA.count, partsB.count)
-        for i in 0..<maxLen {
-            let va = i < partsA.count ? partsA[i] : 0
-            let vb = i < partsB.count ? partsB[i] : 0
-            if va < vb { return -1 }
-            if va > vb { return 1 }
         }
-        return 0
     }
 }

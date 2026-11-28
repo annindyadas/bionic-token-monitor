@@ -111,7 +111,7 @@ func doctor() -> Int32 {
         print("✗ " + s)
     }
 
-    print("Token Monitor --doctor")
+    print("Bionic Token Monitor --doctor")
     let config = Config.load()
     print("config:  " + Paths.configFile)
     print("state:   " + Paths.stateFile + (FileManager.default.fileExists(atPath: Paths.stateFile)
