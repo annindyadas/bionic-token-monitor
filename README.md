@@ -1,13 +1,17 @@
 # Token Monitor
 
-Native macOS menu-bar widget for **LM Studio Bionic** — the local-LLM agent harness.
+Native macOS menu-bar widget for **[LM Studio Bionic](https://bionic.lmstudio.com)** — the local-LLM agent harness.
 It tracks your token metrics in real time: current and average generation speed
 (tokens/sec), tokens today / total, estimated dollar value, per-model statistics,
 a daily / weekly / monthly / yearly usage chart, and a recent-calls feed.
 
-It works with **any model you load into Bionic** — no per-model setup. Token
+It works with **any model you load into [Bionic](https://bionic.lmstudio.com)** — no per-model setup. Token
 counting uses each model's own `tokenizer.json` (BPE), with a character-count
 heuristic fallback for models that ship none.
+
+## Screenshot
+
+![Token Monitor — Overview](screenshot.png)
 
 - Pure Swift + SwiftUI (`MenuBarExtra`) — no Python, no browser, no network beyond `127.0.0.1`
 - Reads Bionic session journals **read-only** — never writes to Bionic's data
