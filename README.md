@@ -11,7 +11,7 @@ heuristic fallback for models that ship none.
 
 ## Screenshot
 
-![Token Monitor — Overview](screenshot.png)
+![Token Monitor — Overview](screenshot.png){width=480px}
 
 - Pure Swift + SwiftUI (`MenuBarExtra`) — no Python, no browser, no network beyond `127.0.0.1`
 - Reads Bionic session journals **read-only** — never writes to Bionic's data
