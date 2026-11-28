@@ -1,5 +1,6 @@
 # Build artifacts
 TokenMonitor.app/
+BionicTokenMonitor.app/
 build-tmp/
 
 # Local machine state (lives in ~/Library/Application Support/TokenMonitor anyway)
