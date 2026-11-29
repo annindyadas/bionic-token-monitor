@@ -34,6 +34,10 @@ swiftc -O -target arm64-apple-macosx13.0 \
 
 # Ad-hoc code signing: gives the app a stable local identity so macOS can
 # manage it as a login item and persist privacy permissions across launches.
+# Clear extended attributes first: the com.apple.provenance xattr that modern
+# macOS stamps on freshly written files makes codesign fail with "resource
+# fork / detritus not allowed".
+xattr -cr "$APP" 2>/dev/null || true
 codesign --force --sign - "$BIN"
 
 cat > "$APP/Contents/Info.plist" <<'EOF'
@@ -52,9 +56,9 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.1</string>
+    <string>1.0.2</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>

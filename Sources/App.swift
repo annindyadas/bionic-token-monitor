@@ -169,7 +169,12 @@ final class Engine: ObservableObject {
         }
         tokenizerBadge = r.stats.estTokens == 0 ? "exact" : "~est."
 
-        if let l = r.stats.latestCall, l.gap > 0 {
+        if phase == .generating {
+            // Bionic writes the assistant entry only when the call completes
+            // and exposes no live token counter, so a live speed is
+            // unavailable — show the state instead of a stale number.
+            speedSub = "updates when the call completes"
+        } else if let l = r.stats.latestCall, l.tps > 0 {
             currentTps = l.tps
             speedSub = "last call · " + Engine.timeAgo(l.ts)
         } else if avgTps > 0 {
@@ -298,7 +303,9 @@ final class Engine: ObservableObject {
         let idleStale = phase == .idle && lastCallTs > 0
             && (Date().timeIntervalSince1970 * 1000 - Double(lastCallTs)) / 1000 > 60
         let num: String
-        if currentTps > 0 && !idleStale {
+        if phase == .generating {
+            num = "…"
+        } else if currentTps > 0 && !idleStale {
             num = String(format: "%.1f t/s", currentTps)
         } else {
             num = idleStale ? "idle" : "—"
@@ -615,16 +622,23 @@ struct OverviewView: View {
             HStack(spacing: 16) {
                 // Left: hero metric (current speed)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("current speed")
+                    Text(engine.phase == .generating ? "status" : "current speed")
                         .font(.system(size: 9, weight: .semibold))
                         .textCase(.uppercase)
                         .foregroundStyle(.tertiary)
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(engine.currentTps, format: .number.precision(.fractionLength(1)))
-                            .font(.system(size: 40, weight: .bold, design: .rounded).monospacedDigit())
-                        Text("tok/s")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundStyle(.secondary)
+                    if engine.phase == .generating {
+                        Text("Generating…")
+                            .font(.system(size: 26, weight: .bold, design: .rounded))
+                            .foregroundStyle(.blue)
+                            .opacity(engine.pulsing ? 1 : 0.4)
+                    } else {
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(engine.currentTps, format: .number.precision(.fractionLength(1)))
+                                .font(.system(size: 40, weight: .bold, design: .rounded).monospacedDigit())
+                            Text("tok/s")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     Text(engine.speedSub)
                         .font(.system(size: 11))
@@ -831,7 +845,7 @@ struct OverviewView: View {
                 .foregroundStyle(.tertiary)
                 ForEach(Array(engine.recent.prefix(3))) { c in
                     HStack(spacing: 6) {
-                        Text(String(format: "%.1f t/s", c.tps))
+                        Text(c.tps > 0 ? String(format: "%.1f t/s", c.tps) : "—")
                             .font(.system(size: 12).monospacedDigit())
                             .foregroundStyle(.primary)
                             .frame(width: 58, alignment: .leading)

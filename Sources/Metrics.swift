@@ -329,6 +329,17 @@ final class Scanner {
 
     // MARK: aggregation
 
+    /// Generation seconds usable for speed math, or nil when unreliable.
+    /// Journal entries written in a batch (session replay / flush / sub-agent
+    /// sync) carry millisecond spacing while holding full generations — a
+    /// 15K-token message 1 ms after its predecessor is not a 15M t/s run.
+    /// Floor: 1 s, or tokens/1000 s at a 1000 t/s ceiling.
+    private func speedGap(_ m: EntryMeta) -> Double? {
+        guard m.gapSec > 0, m.gapSec <= config.maxGapSecondsForSpeed else { return nil }
+        let floor = max(1.0, Double(m.tokens) / 1000.0)
+        return m.gapSec >= floor ? m.gapSec : nil
+    }
+
     func deriveStats() -> Stats {
         var byModel: [String: ModelStats] = [:]
         var totalCalls = 0
@@ -353,18 +364,18 @@ final class Scanner {
             estTokens += m.exact ? 0 : m.tokens
             if m.ts < firstUsed { firstUsed = m.ts }
             if m.ts > lastUsed { lastUsed = m.ts }
-            if m.gapSec > 0 && m.gapSec <= config.maxGapSecondsForSpeed { totalGenSec += m.gapSec }
+            if let g = speedGap(m) { totalGenSec += g }
 
             var ms = byModel[m.model] ?? ModelStats()
             ms.calls += 1
             ms.tokens += m.tokens
             ms.reasoningTokens += m.reasoningTokens
             if !m.exact { ms.estTokens += m.tokens }
-            if m.gapSec > 0 && m.gapSec <= config.maxGapSecondsForSpeed { ms.genSec += m.gapSec }
+            if let g = speedGap(m) { ms.genSec += g }
             if m.ts < ms.firstTs { ms.firstTs = m.ts }
             if m.ts > ms.lastTs {
                 ms.lastTs = m.ts
-                ms.lastCallTps = m.gapSec > 0 ? Double(m.tokens) / m.gapSec : 0
+                ms.lastCallTps = speedGap(m).map { Double(m.tokens) / $0 } ?? 0
             }
             for t in m.tools { ms.tools[t, default: 0] += 1 }
             byModel[m.model] = ms
@@ -377,9 +388,9 @@ final class Scanner {
                 if dayStart == todayStart {
                     tokensToday += m.tokens
                     modelTokensToday[m.model, default: 0] += m.tokens
-                    if m.gapSec > 0 && m.gapSec <= config.maxGapSecondsForSpeed {
-                        genSecToday += m.gapSec
-                        let tps = Double(m.tokens) / m.gapSec
+                    if let g = speedGap(m) {
+                        genSecToday += g
+                        let tps = Double(m.tokens) / g
                         if tps > peakTpsToday { peakTpsToday = tps }
                     }
                 }
@@ -387,7 +398,7 @@ final class Scanner {
 
             recent.append(RecentCall(
                 ts: m.ts, model: m.model, tokens: m.tokens,
-                gap: m.gapSec, tps: m.gapSec > 0 ? Double(m.tokens) / m.gapSec : 0))
+                gap: m.gapSec, tps: speedGap(m).map { Double(m.tokens) / $0 } ?? 0))
         }
 
         recent.sort { $0.ts > $1.ts }
