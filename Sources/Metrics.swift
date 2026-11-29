@@ -333,10 +333,12 @@ final class Scanner {
     /// Journal entries written in a batch (session replay / flush / sub-agent
     /// sync) carry millisecond spacing while holding full generations — a
     /// 15K-token message 1 ms after its predecessor is not a 15M t/s run.
-    /// Floor: 1 s, or tokens/1000 s at a 1000 t/s ceiling.
+    /// Floor: 1 s, or tokens/ceiling s where the ceiling is the user-set
+    /// `maxPlausibleTps` (default 1000).
     private func speedGap(_ m: EntryMeta) -> Double? {
         guard m.gapSec > 0, m.gapSec <= config.maxGapSecondsForSpeed else { return nil }
-        let floor = max(1.0, Double(m.tokens) / 1000.0)
+        let ceiling = config.maxPlausibleTps > 0 ? config.maxPlausibleTps : 1000.0
+        let floor = max(1.0, Double(m.tokens) / ceiling)
         return m.gapSec >= floor ? m.gapSec : nil
     }
 

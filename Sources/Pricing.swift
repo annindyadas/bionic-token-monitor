@@ -24,6 +24,8 @@ struct Config: Equatable {
     var apiBase = "http://127.0.0.1:1234"
     var includeSubSessions = false
     var maxGapSecondsForSpeed: Double = 1800
+    /// Speed ceiling (t/s) for artifact detection in speed math.
+    var maxPlausibleTps: Double = 1000
     var pricing: [String: Pricing] = [:]
     var defaultPricing: Pricing? = Pricing(inputPerM: 0.60, outputPerM: 2.40)
 
@@ -33,6 +35,7 @@ struct Config: Equatable {
         lhs.apiBase == rhs.apiBase &&
         lhs.includeSubSessions == rhs.includeSubSessions &&
         lhs.maxGapSecondsForSpeed == rhs.maxGapSecondsForSpeed &&
+        lhs.maxPlausibleTps == rhs.maxPlausibleTps &&
         lhs.pricing == rhs.pricing &&
         lhs.defaultPricing == rhs.defaultPricing
     }
@@ -76,6 +79,7 @@ struct Config: Equatable {
             if let s = obj["apiBase"] as? String { c.apiBase = s }
             if let b = obj["includeSubSessions"] as? Bool { c.includeSubSessions = b }
             if let n = obj["maxGapSecondsForSpeed"] as? Double { c.maxGapSecondsForSpeed = n }
+            if let n = obj["maxPlausibleTps"] as? Double { c.maxPlausibleTps = n }
             if let p = obj["pricing"] as? [String: Any] {
                 for (k, v) in p {
                     if let d = v as? [String: Any] {
@@ -102,6 +106,7 @@ struct Config: Equatable {
             "apiBase": c.apiBase,
             "includeSubSessions": c.includeSubSessions,
             "maxGapSecondsForSpeed": c.maxGapSecondsForSpeed,
+            "maxPlausibleTps": c.maxPlausibleTps,
         ]
         if !c.pricing.isEmpty {
             obj["pricing"] = c.pricing.mapValues { ["inputPerM": $0.inputPerM, "outputPerM": $0.outputPerM] }
@@ -124,6 +129,7 @@ struct Config: Equatable {
           "apiBase": "http://127.0.0.1:1234",
           "includeSubSessions": false,
           "maxGapSecondsForSpeed": 1800,
+          "maxPlausibleTps": 1000,
           "defaultPricing": { "inputPerM": 0.60, "outputPerM": 2.40 },
           "pricing": {}
         }

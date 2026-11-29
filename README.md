@@ -66,7 +66,12 @@ heuristic fallback for models that ship none.
    used and the entry is flagged as an estimate.
 4. **Speed & phase** — per-call speed = tokens / generation seconds, with a
    configurable gap threshold (`maxGapSecondsForSpeed`, default 1800 s) that
-   splits stalls. The phase (generating / tool running / idle) comes from the
+   splits stalls. A second guard, the **plausible-speed ceiling**
+   (`maxPlausibleTps`, default 1000 t/s), discards entries whose implied speed
+   exceeds it: Bionic batch-flushes journal entries on session replay/sync with
+   millisecond spacing, which would otherwise produce impossible readings in
+   the millions of t/s. Raise the ceiling on very fast hardware if real speeds
+   get dropped. The phase (generating / tool running / idle) comes from the
    live journal tail plus polling the Bionic local API
    (`http://127.0.0.1:1234/api/v0/models`).
 5. **Money** — estimated $ = input tokens × input price + output tokens ×
@@ -150,6 +155,7 @@ fields optional, defaults in parentheses). Can also be overridden per launch via
 | `apiBase` | `http://127.0.0.1:1234` | Bionic local API for live model state |
 | `includeSubSessions` | `false` | Count sub-agent sessions too |
 | `maxGapSecondsForSpeed` | `1800` | Idle gap (s) that splits a generation for speed math |
+| `maxPlausibleTps` | `1000` | Speed ceiling (t/s) for artifact detection — entries implying a faster speed are excluded from peak/average/run time (batch-flushed journal entries); raise for very fast setups |
 | `pricing` | `_default: 0.60 / 2.40` | Per-model `{inputPerM, outputPerM}` |
 
 ## Limitations

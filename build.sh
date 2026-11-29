@@ -19,6 +19,10 @@ module sqlite3 {
 }
 EOF
 
+# Compile to a temp path first: files written by a shell spawned from a GUI
+# app get a kernel com.apple.provenance xattr that xattr(1) cannot remove and
+# that codesign rejects as "detritus". A plain cp() makes a fresh inode with
+# no inherited attributes, which signs cleanly.
 swiftc -O -target arm64-apple-macosx13.0 \
     Sources/ByteTable.swift \
     Sources/BPE.swift \
@@ -28,15 +32,15 @@ swiftc -O -target arm64-apple-macosx13.0 \
     Sources/Metrics.swift \
     Sources/App.swift \
     Sources/main.swift \
-    -o "$BIN" \
+    -o build-tmp/BionicTokenMonitor \
     -Xcc -fmodule-map-file="$(pwd)/build-tmp/sqlite3.modulemap" \
     -framework SwiftUI -framework AppKit -framework ServiceManagement -lsqlite3
 
+cp build-tmp/BionicTokenMonitor "$BIN"
+chmod 755 "$BIN"
+
 # Ad-hoc code signing: gives the app a stable local identity so macOS can
 # manage it as a login item and persist privacy permissions across launches.
-# Clear extended attributes first: the com.apple.provenance xattr that modern
-# macOS stamps on freshly written files makes codesign fail with "resource
-# fork / detritus not allowed".
 xattr -cr "$APP" 2>/dev/null || true
 codesign --force --sign - "$BIN"
 
@@ -56,9 +60,9 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.2</string>
+    <string>1.0.3</string>
     <key>CFBundleVersion</key>
-    <string>3</string>
+    <string>4</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>

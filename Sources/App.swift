@@ -1341,6 +1341,15 @@ struct SettingsView: View {
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 90)
                     }
+                    HStack {
+                        Text("Max plausible speed (t/s)")
+                            .font(.system(size: 11))
+                            .help("Speed ceiling used to detect impossible readings. Journal entries written in millisecond batches (session replay/flush) would otherwise produce fake speeds in the millions; entries that would exceed this speed are excluded from peak, averages and run time. Default 1000 t/s. Raise it if you run small models on a very fast Mac (e.g. 256 GB memory) and see '—' where a speed should be; lower it only if impossible spikes still appear.")
+                        Spacer()
+                        TextField("", value: $engine.scanner.config.maxPlausibleTps, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 90)
+                    }
                     Toggle("Include sub-sessions", isOn: $engine.scanner.config.includeSubSessions)
                 }
             }
