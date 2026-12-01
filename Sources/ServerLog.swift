@@ -21,6 +21,16 @@ final class ServerLog {
         var model: String?
     }
 
+    private struct PendingRequest {
+        var startedAt: Date
+        var model: String?
+    }
+
+    /// Bionic logs can omit a completion when a request is interrupted. Keep a
+    /// recent unmatched start visible across monitor restarts, but let stale
+    /// requests expire so a failed call cannot pin the status indefinitely.
+    private let pendingRequestTimeout: TimeInterval = 30 * 60
+
     private let dir: String
     private let tsFormatter: DateFormatter
     private let dayFormatter: DateFormatter
@@ -29,10 +39,8 @@ final class ServerLog {
     private var offset: UInt64 = 0
     private var fileID: UInt64?
     private var tail = ""
-    private var inFlight = 0
+    private var pendingRequests: [PendingRequest] = []
     private var primed = false
-    /// Model names from start lines, FIFO — popped to pair with completions.
-    private var startModels: [String] = []
     private var caughtUp = false
 
     /// A request has started but not yet completed (API or journal call).
@@ -62,12 +70,15 @@ final class ServerLog {
             caughtUp = true
             catchUpToday()
         }
+        expireStaleRequests()
         guard let f = currentFile() else { return }
         let attrs = try? FileManager.default.attributesOfItem(atPath: f)
         let size = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
         let id = (attrs?[.systemFileNumber] as? NSNumber)?.uint64Value
 
-        // New file (rotation) or truncated: re-read from the top.
+        // A new file means log rotation. Read it from the start, preserving
+        // pending requests that began in the previous file. A truncation also
+        // resets the byte cursor; pending requests still expire by age.
         // Read the new file from its beginning (don't re-prime) so request
         // events written to it before this poll aren't missed. The
         // skip-to-end snapshot is only done once, at startup, by
@@ -77,8 +88,6 @@ final class ServerLog {
             fileID = id
             offset = 0
             tail = ""
-            inFlight = 0
-            startModels = []
         }
 
         // First time we see this file (startup, before catch-up parked the
@@ -165,36 +174,58 @@ final class ServerLog {
             tail = ""
             primed = true
         }
-        // Historical start lines must not set the live in-flight state: a
-        // start with no matching completion in the logs (errored request,
-        // or one in flight at launch) would otherwise pin the menu bar on
-        // "Generating…" forever. Completions replayed above still count
-        // toward today's stats. Tradeoff: a request already running at
-        // launch won't show as generating until the next request starts.
-        inFlight = 0
-        generating = false
-        startModels = []
+        // Preserve recent unmatched starts so a request already running at
+        // monitor launch remains visible. Old or abandoned starts expire.
+        expireStaleRequests()
     }
 
     private func process(_ line: String) {
         let ts = lineTimestamp(line)
-        if line.contains("Running chat completion on conversation with") {
-            inFlight += 1
+        // Match the event in its log header, not merely anywhere in the line.
+        // Bionic can include model output in its logs; that output may quote
+        // these marker strings (for example, when generating source code).
+        if isStartLine(line) {
+            pendingRequests.append(PendingRequest(startedAt: ts ?? Date(), model: startModel(line)))
             generating = true
-            if let m = startModel(line) { startModels.append(m) }
-        } else if line.contains("INFO:omlx.server:Chat completion:") {
-            inFlight = max(0, inFlight - 1)
-            generating = inFlight > 0
-            if var c = parseCompletion(line, ts: ts) {
-                c.model = startModels.isEmpty ? nil : startModels.removeFirst()
-                lastCompletion = c
-                lastTps = c.tps
-                completions.append(c)
-                if completions.count > 1000 {
-                    completions.removeFirst(completions.count - 1000)
-                }
+        } else if isCompletionLine(line), var c = parseCompletion(line, ts: ts) {
+            // Only a real, parseable completion may close an in-flight call.
+            let request = pendingRequests.isEmpty ? nil : pendingRequests.removeFirst()
+            generating = !pendingRequests.isEmpty
+            c.model = request?.model
+            lastCompletion = c
+            lastTps = c.tps
+            completions.append(c)
+            if completions.count > 1000 {
+                completions.removeFirst(completions.count - 1000)
             }
         }
+    }
+
+    private func expireStaleRequests(now: Date = Date()) {
+        pendingRequests.removeAll { now.timeIntervalSince($0.startedAt) > pendingRequestTimeout }
+        generating = !pendingRequests.isEmpty
+    }
+
+    private func isStartLine(_ line: String) -> Bool {
+        guard let model = startModel(line),
+              let close = line.firstIndex(of: "]") else { return false }
+        let afterTimestamp = line.index(after: close)
+        guard line[afterTimestamp...].hasPrefix("[INFO][") else { return false }
+        guard let levelClose = line[afterTimestamp...].firstIndex(of: "]") else { return false }
+        let afterLevel = line.index(after: levelClose)
+        guard line[afterLevel] == "[",
+              let modelClose = line[afterLevel...].firstIndex(of: "]") else { return false }
+        // Ensure the parsed header model belongs to this exact prefix.
+        let headerModel = String(line[line.index(after: afterLevel)..<modelClose])
+        guard headerModel == model else { return false }
+        let message = line[line.index(after: modelClose)...]
+        return message.hasPrefix(" Running chat completion on conversation with ")
+    }
+
+    private func isCompletionLine(_ line: String) -> Bool {
+        guard line.hasPrefix("["), let close = line.firstIndex(of: "]") else { return false }
+        let rest = line[line.index(after: close)...]
+        return rest.hasPrefix("[DEBUG] INFO:omlx.server:Chat completion:")
     }
 
     /// Model name from a start line: `[ts][LEVEL][model] Running chat ...`
