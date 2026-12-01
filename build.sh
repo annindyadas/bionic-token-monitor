@@ -28,6 +28,7 @@ swiftc -O -target arm64-apple-macosx13.0 \
     Sources/BPE.swift \
     Sources/Journal.swift \
     Sources/LiveAPI.swift \
+    Sources/ServerLog.swift \
     Sources/Pricing.swift \
     Sources/Metrics.swift \
     Sources/App.swift \

@@ -73,24 +73,42 @@ func dump() -> Int32 {
         print("error: \(e)")
         return 1
     }
-    let byModel: [String: [String: Any]] = r.stats.byModel.mapValues { m in
+    // Merge API-only completions (server log) the same way the app does,
+    // so --dump reflects what the UI shows.
+    let serverLog = ServerLog(bionicRoot: config.resolvedBionicRoot)
+    serverLog.poll()
+    let merged = scanner.mergeApiCompletions(r.stats, completions: serverLog.completions)
+
+    func byModelJSON(_ s: Stats) -> [String: [String: Any]] {
+        s.byModel.mapValues { m in
+            [
+                "calls": m.calls,
+                "tokens": m.tokens,
+                "genSec": m.genSec,
+                "avgTps": m.genSec > 0 ? Double(m.tokens) / m.genSec : 0.0,
+                "estTokens": m.estTokens,
+            ]
+        }
+    }
+    func statsJSON(_ s: Stats) -> [String: Any] {
         [
-            "calls": m.calls,
-            "tokens": m.tokens,
-            "genSec": m.genSec,
-            "avgTps": m.genSec > 0 ? Double(m.tokens) / m.genSec : 0.0,
-            "estTokens": m.estTokens,
+            "totalCalls": s.totalCalls,
+            "totalTokens": s.totalTokens,
+            "totalGenSec": s.totalGenSec,
+            "avgTps": s.totalGenSec > 0 ? Double(s.totalTokens) / s.totalGenSec : 0.0,
+            "tokensToday": s.tokensToday,
+            "callsToday": s.callsToday,
+            "genSecToday": s.genSecToday,
+            "contextUsed": s.contextUsed ?? NSNull(),
+            "estTokens": s.estTokens,
+            "byModel": byModelJSON(s),
         ]
     }
     let out: [String: Any] = [
-        "totalCalls": r.stats.totalCalls,
-        "totalTokens": r.stats.totalTokens,
-        "totalGenSec": r.stats.totalGenSec,
-        "avgTps": r.stats.totalGenSec > 0 ? Double(r.stats.totalTokens) / r.stats.totalGenSec : 0.0,
-        "tokensToday": r.stats.tokensToday,
-        "estTokens": r.stats.estTokens,
+        "journalOnly": statsJSON(r.stats),
+        "withApi": statsJSON(merged),
+        "apiCompletionsSeen": serverLog.completions.count,
         "phase": r.phase.rawValue,
-        "byModel": byModel,
     ]
     guard let data = try? JSONSerialization.data(withJSONObject: out,
                                                  options: [.prettyPrinted, .sortedKeys]),

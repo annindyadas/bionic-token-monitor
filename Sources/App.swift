@@ -60,6 +60,7 @@ final class Engine: ObservableObject {
     @Published var currentTps: Double = 0
     @Published var speedSub = "no calls yet"
     @Published var tokensToday = 0
+    @Published var callsToday = 0
     @Published var tokensAll = 0
     @Published var valueUSD = 0.0
     @Published var avgTps: Double = 0
@@ -83,16 +84,13 @@ final class Engine: ObservableObject {
     @Published var topModelTokensToday = 0
     @Published var contextLoaded: Int?
     @Published var contextMax: Int?
+    @Published var contextUsed: Int?
 
     var avgTpsToday: Double { genSecToday > 0 ? Double(tokensToday) / genSecToday : 0 }
 
-    var contextFraction: Double {
-        guard let l = contextLoaded, let m = contextMax, m > 0 else { return 0 }
-        return min(1, Double(l) / Double(m))
-    }
-
     var scanner: Scanner
     private let api: LiveAPI
+    private let serverLog: ServerLog
     private var live = LiveModel(data: nil)
     private var started = false
 
@@ -100,6 +98,7 @@ final class Engine: ObservableObject {
         let config = Config.load()
         self.scanner = Scanner(config: config)
         self.api = LiveAPI(base: config.apiBase)
+        self.serverLog = ServerLog(bionicRoot: config.resolvedBionicRoot)
     }
 
     var statusText: String { phase.label }
@@ -119,9 +118,10 @@ final class Engine: ObservableObject {
                 if self.phase == .generating { self.pulsing.toggle() } else { self.pulsing = false }
             }
         }
-        // Every 3 s: live model API
+        // Every 3 s: live model API + server-log activity (API calls)
         Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { _ in
             Task { @MainActor in
+                self.serverLog.poll()
                 let m = await self.api.poll()
                 self.live = m
                 self.bionicOnline = m.online
@@ -148,19 +148,27 @@ final class Engine: ObservableObject {
     }
 
     private func publish(_ r: ScanResult) {
-        hasData = r.stats.hasData
+        // API-driven calls (e.g. VS Code Copilot via the LM Studio base URL)
+        // never write journal entries, so the journal-derived stats miss
+        // them. The server log captures every request — fold the API-only
+        // completions in (deduped against the journal) before publishing.
+        let stats = scanner.mergeApiCompletions(r.stats, completions: serverLog.completions)
+        hasData = stats.hasData
         hasProject = r.hasProject
-        tokensToday = r.stats.tokensToday
-        tokensAll = r.stats.totalTokens
-        valueUSD = r.stats.valueUSD
-        avgTps = r.stats.totalGenSec > 0 ? Double(r.stats.totalTokens) / r.stats.totalGenSec : 0
-        daily = r.stats.daily
-        recent = r.stats.recent
+        tokensToday = stats.tokensToday
+        callsToday = stats.callsToday
+        contextUsed = stats.contextUsed
+        tokensAll = stats.totalTokens
+        valueUSD = stats.valueUSD
+        avgTps = stats.totalGenSec > 0 ? Double(stats.totalTokens) / stats.totalGenSec : 0
+        daily = stats.daily
+        recent = stats.recent
         phase = r.phase
-        lastCallTs = r.stats.latestCall?.ts ?? 0
-        genSecToday = r.stats.genSecToday
-        peakTpsToday = r.stats.peakTpsToday
-        if let top = r.stats.modelTokensToday.max(by: { $0.value < $1.value }) {
+        lastCallTs = stats.latestCall?.ts ?? 0
+        if serverLog.generating { phase = .generating }
+        genSecToday = stats.genSecToday
+        peakTpsToday = stats.peakTpsToday
+        if let top = stats.modelTokensToday.max(by: { $0.value < $1.value }) {
             topModelToday = top.key
             topModelTokensToday = top.value
         } else {
@@ -170,26 +178,36 @@ final class Engine: ObservableObject {
         tokenizerBadge = r.stats.estTokens == 0 ? "exact" : "~est."
 
         if phase == .generating {
-            // Bionic writes the assistant entry only when the call completes
-            // and exposes no live token counter, so a live speed is
-            // unavailable — show the state instead of a stale number.
-            speedSub = "updates when the call completes"
-        } else if let l = r.stats.latestCall, l.tps > 0 {
-            currentTps = l.tps
-            speedSub = "last call · " + Engine.timeAgo(l.ts)
-        } else if avgTps > 0 {
-            currentTps = avgTps
-            speedSub = "avg (all-time)"
-        } else {
+            // The server log has no per-token progress line, so a live speed
+            // isn't available mid-call — show the state instead.
             currentTps = 0
-            speedSub = "no calls yet"
+            speedSub = "in flight"
+        } else {
+            // Show whichever source is newer: a journal call (Bionic UI) or
+            // an API-only call (e.g. Copilot via the base URL) captured by
+            // the server log.
+            let journalTs = stats.latestCall?.ts ?? 0
+            let apiTs = serverLog.lastCompletion.map { Int64($0.ts.timeIntervalSince1970 * 1000) } ?? 0
+            if apiTs > journalTs, let c = serverLog.lastCompletion, c.tps > 0 {
+                currentTps = c.tps
+                speedSub = "last call (API) · " + Engine.timeAgo(apiTs)
+            } else if let l = stats.latestCall, l.tps > 0 {
+                currentTps = l.tps
+                speedSub = "last call · " + Engine.timeAgo(l.ts)
+            } else if avgTps > 0 {
+                currentTps = avgTps
+                speedSub = "avg (all-time)"
+            } else {
+                currentTps = 0
+                speedSub = "no calls yet"
+            }
         }
 
         let active = Set(live.loaded.map { $0.id })
         
         // Build usage-based models
         var usageModels: [String: ModelView] = [:]
-        for (modelId, m) in r.stats.byModel {
+        for (modelId, m) in stats.byModel {
             usageModels[modelId] = ModelView(
                 id: modelId,
                 calls: m.calls,
@@ -256,7 +274,7 @@ final class Engine: ObservableObject {
         guard let dp = scanner.config.defaultPricing else { return }
         var config = scanner.config
         var changed = false
-        for m in allKnownModels where config.pricing[m.id] == nil {
+        for m in allKnownModels where m.id != "api" && config.pricing[m.id] == nil {
             config.pricing[m.id] = dp
             changed = true
         }
@@ -686,10 +704,12 @@ struct OverviewView: View {
                 StatCard(title: "Tokens (all)", value: Engine.fmtInt(engine.tokensAll), icon: "square.stack.3d.up")
                 StatCard(title: "Est. $ value", value: "$" + String(format: "%.2f", engine.valueUSD), icon: "dollarsign.circle")
                 StatCard(title: "Calls today",
-                         value: Engine.fmtInt(engine.recent.count),
+                         value: Engine.fmtInt(engine.callsToday),
                          icon: "text.bubble")
                 topModelCell
-                contextCell
+                StatCard(title: "Run time today",
+                         value: engine.genSecToday > 0 ? Engine.fmtDuration(engine.genSecToday) : "—",
+                         icon: "clock")
             }
         }
     }
@@ -722,34 +742,6 @@ struct OverviewView: View {
     private var topModelPctStr: String {
         guard engine.tokensToday > 0 else { return "0" }
         return String(Int((Double(engine.topModelTokensToday) / Double(engine.tokensToday) * 100).rounded()))
-    }
-
-    // Icon cell: loaded model's context window as a ring gauge.
-    // Ring shows loaded window / max window; hover has the exact numbers.
-    private var contextCell: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 4) {
-                RingGauge(fraction: engine.contextFraction)
-                    .frame(width: 12, height: 12)
-                Text("Context")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.secondary)
-            }
-            Text(engine.contextLoaded != nil
-                 ? Engine.fmtInt(engine.contextLoaded! / 1024) + "k"
-                 : "—")
-                .font(.system(size: 11, weight: .semibold).monospacedDigit())
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .help(contextTooltip)
-    }
-
-    private var contextTooltip: String {
-        if let l = engine.contextLoaded, let m = engine.contextMax {
-            let pct = Int((Double(l) / Double(m) * 100).rounded())
-            return "Loaded window " + Engine.fmtInt(l / 1024) + "k of " + Engine.fmtInt(m / 1024) + "k max (" + String(pct) + ")"
-        }
-        return "No model loaded right now"
     }
 
     private var sparklineCard: some View {
@@ -929,24 +921,6 @@ struct StatCard: View {
                 .minimumScaleFactor(0.7)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-// Small ring gauge used for the context cell (loaded / max window).
-struct RingGauge: View {
-    let fraction: Double
-
-    var body: some View {
-        let f = min(1, max(0, fraction))
-        ZStack {
-            Circle()
-                .stroke(Color.gray.opacity(0.25), lineWidth: 3)
-            Circle()
-                .trim(from: 0, to: max(0.0001, f))
-                .stroke(f > 0 ? Color.blue : Color.gray.opacity(0.25),
-                        style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-        }
     }
 }
 

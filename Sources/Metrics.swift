@@ -19,6 +19,28 @@ struct JournalState: Codable {
     var frontiers: [String: String] = [:]   // "<project>/<sessionId>" -> processed head id
     var lastTs: [String: Int64] = [:]       // "<project>/<sessionId>" -> last ts seen in walk
     var entries: [String: EntryMeta] = [:]  // entryId -> assistant entry meta
+    var contextTokens: [String: Int] = [:]  // entryId -> full context token count (all roles)
+
+    init() {}
+
+    init(frontiers: [String: String], lastTs: [String: Int64],
+         entries: [String: EntryMeta], contextTokens: [String: Int]) {
+        self.frontiers = frontiers
+        self.lastTs = lastTs
+        self.entries = entries
+        self.contextTokens = contextTokens
+    }
+
+    // `contextTokens` was added after the first release: old state.json files lack the
+    // key, and synthesized decoding would reject them (Swift does not apply property
+    // defaults to missing keys) — which would force a full rescan on upgrade.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        frontiers = try c.decodeIfPresent([String: String].self, forKey: .frontiers) ?? [:]
+        lastTs = try c.decodeIfPresent([String: Int64].self, forKey: .lastTs) ?? [:]
+        entries = try c.decodeIfPresent([String: EntryMeta].self, forKey: .entries) ?? [:]
+        contextTokens = try c.decodeIfPresent([String: Int].self, forKey: .contextTokens) ?? [:]
+    }
 }
 
 // MARK: - Live status
@@ -65,6 +87,7 @@ struct Stats {
     var totalGenSec = 0.0
     var estTokens = 0
     var tokensToday = 0
+    var callsToday = 0
     var genSecToday = 0.0
     var peakTpsToday = 0.0
     var modelTokensToday: [String: Int] = [:]
@@ -74,6 +97,9 @@ struct Stats {
     var valueUSD = 0.0
     var firstUsed = Int64.min
     var lastUsed = Int64.max
+    /// Tokens in the active session's full conversation (all roles, incl. tool I/O),
+    /// i.e. what the next call will send as context. nil = no active session.
+    var contextUsed: Int?
     var hasData: Bool { totalCalls > 0 }
 }
 
@@ -206,6 +232,43 @@ final class Scanner {
         return (total, reasoning, exact)
     }
 
+    /// Full context token count for one message entry (all roles, all parts that reach
+    /// the model): user text, assistant text/reasoning/toolCallRequest, tool results.
+    /// Assistant entries reuse the cached `entries` value (identical part set).
+    /// Results are cached in `state.contextTokens` — BPE is O(n²) per piece, so
+    /// re-counting a 460-entry chain every 1.5 s tick is not an option.
+    private func contextTokens(for e: EntryRecord, model: String?) -> Int {
+        if let c = state.contextTokens[e.id] { return c }
+        if e.role == "assistant" {
+            // Same part set as the usage counter — reuse the cache when present.
+            let n = state.entries[e.id]?.tokens ?? tokenize(e, model: model).tokens
+            state.contextTokens[e.id] = n
+            return n
+        }
+        var total = 0
+        for p in e.parts {
+            let t = p["type"] as? String
+            if t == "text" {
+                let (n, _) = countText((p["text"] as? String) ?? "", model: model)
+                total += n
+            } else if t == "toolCallRequest" {
+                let name = (p["name"] as? String) ?? ""
+                let (n, _) = countText(name + compactJSON(p["parameters"]), model: model)
+                total += n
+            } else if t == "toolCallResult" {
+                for r in (p["result"] as? [[String: Any]]) ?? []
+                where (r["type"] as? String) == "text" {
+                    let (n, _) = countText((r["text"] as? String) ?? "", model: model)
+                    total += n
+                }
+            } else if t == "image" {
+                total += 1000   // rough vision-token estimate; images are rare in journals
+            }
+        }
+        state.contextTokens[e.id] = total
+        return total
+    }
+
     private func compactJSON(_ obj: Any?) -> String {
         guard let obj, JSONSerialization.isValidJSONObject(obj),
               let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
@@ -229,7 +292,7 @@ final class Scanner {
         var fsmEntries: [String: EntryRecord] = [:]
 
         guard let items = try? fm.contentsOfDirectory(atPath: bionic + "/projects") else {
-            return ScanResult(stats: deriveStats(), phase: .idle, error: nil,
+            return ScanResult(stats: deriveStats(contextUsed: nil), phase: .idle, error: nil,
                               changed: false, hasProject: false)
         }
 
@@ -323,8 +386,23 @@ final class Scanner {
             if let ts = e.ts, now - ts > 10 * 60 * 1000 { phase = .idle }
         }
 
-        return ScanResult(stats: deriveStats(), phase: phase, error: fatalErrorMsg,
-                          changed: changed, hasProject: hasProject)
+        // Live context usage: full token count of the active session's conversation.
+        var contextUsed: Int?
+        if let s = fsmSession, let head = s.head, !head.isEmpty {
+            let cacheCountBefore = state.contextTokens.count
+            var total = 0
+            for id in walkChain(head: head, frontier: nil, entries: fsmEntries) {
+                guard let e = fsmEntries[id], e.type == "message" else { continue }
+                total += contextTokens(for: e, model: s.model)
+            }
+            contextUsed = total
+            // Persist the cache even when no new assistant entry arrived, so an
+            // idle session isn't re-tokenized on every tick.
+            if state.contextTokens.count > cacheCountBefore { changed = true }
+        }
+
+        return ScanResult(stats: deriveStats(contextUsed: contextUsed), phase: phase,
+                          error: fatalErrorMsg, changed: changed, hasProject: hasProject)
     }
 
     // MARK: aggregation
@@ -342,7 +420,7 @@ final class Scanner {
         return m.gapSec >= floor ? m.gapSec : nil
     }
 
-    func deriveStats() -> Stats {
+    func deriveStats(contextUsed: Int? = nil) -> Stats {
         var byModel: [String: ModelStats] = [:]
         var totalCalls = 0
         var totalTokens = 0
@@ -356,6 +434,7 @@ final class Scanner {
         let cal = Calendar.current
         let todayStart = cal.startOfDay(for: Date())
         var tokensToday = 0
+        var callsToday = 0
         var genSecToday = 0.0
         var peakTpsToday = 0.0
         var modelTokensToday: [String: Int] = [:]
@@ -389,6 +468,7 @@ final class Scanner {
                 dayBuckets[key] = (dayBuckets[key] ?? 0) + m.tokens
                 if dayStart == todayStart {
                     tokensToday += m.tokens
+                    callsToday += 1
                     modelTokensToday[m.model, default: 0] += m.tokens
                     if let g = speedGap(m) {
                         genSecToday += g
@@ -425,6 +505,7 @@ final class Scanner {
         s.totalGenSec = totalGenSec
         s.estTokens = estTokens
         s.tokensToday = tokensToday
+        s.callsToday = callsToday
         s.genSecToday = genSecToday
         s.peakTpsToday = peakTpsToday
         s.modelTokensToday = modelTokensToday
@@ -434,6 +515,79 @@ final class Scanner {
         s.valueUSD = valueUSD
         s.firstUsed = firstUsed
         s.lastUsed = lastUsed
+        s.contextUsed = contextUsed
+        return s
+    }
+
+    /// Fold API-only completions (e.g. VS Code Copilot via the LM Studio base
+    /// URL) into journal-derived stats. Those calls never write journal
+    /// entries, so without this the stats miss them entirely.
+    ///
+    /// Dedup: a completion is skipped when a journal entry exists within
+    /// `dedupWindowSec` of it — measured on real data, journal entries for
+    /// the same call land within ±4.6 s, while the nearest entry for a
+    /// missed call is ≥81 s away, so 10 s cleanly separates the two.
+    func mergeApiCompletions(_ s: Stats, completions: [ServerLog.Completion],
+                             dedupWindowSec: Double = 10) -> Stats {
+        var s = s
+        guard !completions.isEmpty else { return s }
+
+        let cal = Calendar.current
+        let todayStart = cal.startOfDay(for: Date())
+        let journalTs = state.entries.values.map { $0.ts }
+        let windowMs = Int64(dedupWindowSec * 1000)
+
+        for c in completions {
+            let ts = Int64(c.ts.timeIntervalSince1970 * 1000)
+            // Already counted by the journal?
+            if journalTs.contains(where: { abs($0 - ts) <= windowMs }) { continue }
+
+            let model = c.model ?? "api"
+            let tps = c.tps > 0 ? c.tps : (c.seconds > 0 ? Double(c.tokens) / c.seconds : 0)
+
+            s.totalCalls += 1
+            s.totalTokens += c.tokens
+            if ts < s.firstUsed { s.firstUsed = ts }
+            if ts > s.lastUsed { s.lastUsed = ts }
+            if c.seconds > 0 { s.totalGenSec += c.seconds }
+
+            var ms = s.byModel[model] ?? ModelStats()
+            ms.calls += 1
+            ms.tokens += c.tokens
+            if c.seconds > 0 { ms.genSec += c.seconds }
+            if ts < ms.firstTs { ms.firstTs = ts }
+            if ts > ms.lastTs {
+                ms.lastTs = ts
+                ms.lastCallTps = tps
+            }
+            s.byModel[model] = ms
+
+            if let dayStart = cal.dateInterval(of: .day, for: c.ts)?.start,
+               dayStart >= todayStart.addingTimeInterval(-14 * 86400) {
+                let key = Int64(dayStart.timeIntervalSince1970)
+                if let i = s.daily.firstIndex(where: { Int64($0.day.timeIntervalSince1970) == key }) {
+                    s.daily[i].tokens += c.tokens
+                }
+                if dayStart == todayStart {
+                    s.tokensToday += c.tokens
+                    s.callsToday += 1
+                    s.modelTokensToday[model, default: 0] += c.tokens
+                    if c.seconds > 0 {
+                        s.genSecToday += c.seconds
+                        if tps > s.peakTpsToday { s.peakTpsToday = tps }
+                    }
+                }
+            }
+
+            s.recent.append(RecentCall(ts: ts, model: model, tokens: c.tokens,
+                                       gap: -1, tps: tps))
+            s.valueUSD += Double(c.tokens) / 1_000_000 * config.outputPerM(model)
+        }
+
+        s.recent.sort { $0.ts > $1.ts }
+        for (i, _) in s.recent.prefix(50).enumerated() { s.recent[i].uid = i }
+        s.recent = Array(s.recent.prefix(50))
+        s.latestCall = s.recent.first
         return s
     }
 }
