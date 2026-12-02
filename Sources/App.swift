@@ -80,6 +80,7 @@ final class Engine: ObservableObject {
     @Published var exportMsg: String?
     @Published var genSecToday = 0.0
     @Published var peakTpsToday = 0.0
+    @Published var combinedTpsToday = 0.0
     @Published var topModelToday = ""
     @Published var topModelTokensToday = 0
     @Published var contextLoaded: Int?
@@ -168,6 +169,7 @@ final class Engine: ObservableObject {
         if serverLog.generating { phase = .generating }
         genSecToday = stats.genSecToday
         peakTpsToday = stats.peakTpsToday
+        combinedTpsToday = serverLog.combinedTpsToday()
         if let top = stats.modelTokensToday.max(by: { $0.value < $1.value }) {
             topModelToday = top.key
             topModelTokensToday = top.value
@@ -369,6 +371,7 @@ final class Engine: ObservableObject {
             "tokensAll": tokensAll,
             "estValueUSD": valueUSD,
             "avgTps": avgTps,
+            "combinedTpsToday": combinedTpsToday,
             "phase": phase.rawValue,
             "daily": daily.map { ["day": iso.string(from: $0.day), "tokens": $0.tokens] },
             "recentCalls": recent.map { ["ts": $0.ts, "model": $0.model, "tokens": $0.tokens, "tps": $0.tps] },
@@ -665,7 +668,7 @@ struct OverviewView: View {
                 
                 Spacer()
                 
-                // Right: common "Today" header + three today metrics
+                // Right: common "Today" header + four today metrics
                 VStack(alignment: .trailing, spacing: 4) {
                     Text("today")
                         .font(.system(size: 9, weight: .semibold))
@@ -678,6 +681,14 @@ struct OverviewView: View {
                         Text(engine.avgTpsToday > 0 ? String(format: "%.1f t/s", engine.avgTpsToday) : "—")
                             .font(.system(size: 14, weight: .semibold).monospacedDigit())
                     }
+                    HStack(spacing: 4) {
+                        Text("Combined speed")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                        Text(engine.combinedTpsToday > 0 ? String(format: "%.1f t/s", engine.combinedTpsToday) : "—")
+                            .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                    }
+                    .help("Tokens from completed requests in the server log, divided by the time at least one was generating, so parallel requests add up. Excludes prompt processing on streaming calls.")
                     HStack(spacing: 4) {
                         Text("Peak speed")
                             .font(.system(size: 10))

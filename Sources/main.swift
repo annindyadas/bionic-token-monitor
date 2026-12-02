@@ -108,6 +108,7 @@ func dump() -> Int32 {
         "journalOnly": statsJSON(r.stats),
         "withApi": statsJSON(merged),
         "apiCompletionsSeen": serverLog.completions.count,
+        "combinedTpsToday": serverLog.combinedTpsToday(),
         "phase": r.phase.rawValue,
     ]
     guard let data = try? JSONSerialization.data(withJSONObject: out,

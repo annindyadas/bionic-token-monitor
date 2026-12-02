@@ -20,7 +20,8 @@ heuristic fallback for models that ship none.
 ## Features
 
 - **Overview** — hero current tokens/sec (labelled "current speed") beside a
-  "today" block with average speed, peak speed and total run time. A 3×2 icon
+  "today" block with average speed, combined speed (parallel requests add up),
+  peak speed and total run time. A 3×2 icon
   grid: tokens today, tokens (all), estimated $ value, calls today, top model
   today and loaded-model context window (hover either for full details). Below,
   a usage bar chart with a Daily / Weekly / Monthly / Yearly range switcher, and
@@ -74,6 +75,12 @@ heuristic fallback for models that ship none.
    get dropped. The phase (generating / tool running / idle) comes from the
    live journal tail plus polling the Bionic local API
    (`http://127.0.0.1:1234/api/v0/models`).
+   **Combined speed** is computed separately, from today's server-log
+   completions: all generated tokens divided by the wall-clock time during
+   which at least one request was generating, with overlaps counted once. Two
+   parallel 30 t/s requests therefore read as 60 t/s. It updates as requests
+   finish, and log timestamps are whole seconds, so overlap edges are only
+   accurate to about 1 s.
 5. **Money** — estimated $ = input tokens × input price + output tokens ×
    output price, per model, with a `_default` fallback. For local models this
    is a comparison aid, not a billing figure.
