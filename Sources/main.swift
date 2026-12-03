@@ -78,6 +78,7 @@ func dump() -> Int32 {
     let serverLog = ServerLog(bionicRoot: config.resolvedBionicRoot)
     serverLog.poll()
     let merged = scanner.mergeApiCompletions(r.stats, completions: serverLog.completions)
+    let spans = ServerLog.mergeSpans(log: serverLog.spans, journal: r.spans)
 
     func byModelJSON(_ s: Stats) -> [String: [String: Any]] {
         s.byModel.mapValues { m in
@@ -108,7 +109,8 @@ func dump() -> Int32 {
         "journalOnly": statsJSON(r.stats),
         "withApi": statsJSON(merged),
         "apiCompletionsSeen": serverLog.completions.count,
-        "combinedTpsToday": serverLog.combinedTpsToday(),
+        "combinedTpsToday": ServerLog.combinedTpsToday(spans),
+        "latestCombinedTps": ServerLog.latestCombined(spans)?.tps ?? 0,
         "phase": r.phase.rawValue,
     ]
     guard let data = try? JSONSerialization.data(withJSONObject: out,

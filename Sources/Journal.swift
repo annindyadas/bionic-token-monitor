@@ -78,6 +78,9 @@ struct EntryRecord {
     var role: String?
     var hasToolCall: Bool
     var parts: [[String: Any]]
+    /// Bionic's token count for a reply a model actually produced. Absent on
+    /// other entries, including the copies made when history is rewritten.
+    var generatedTokens: Int? = nil
 }
 
 /// Walks the chain backwards from `head` applying the redirect splice rule
@@ -211,8 +214,13 @@ final class JournalReader {
                     break
                 }
             }
+            var generatedTokens: Int?
+            if role == "assistant", let context = j["context"] as? [String: Any] {
+                generatedTokens = (context["self"] as? NSNumber)?.intValue
+            }
             out[id] = EntryRecord(id: id, prev: r[1], redirectTo: r[2], type: type,
-                                  ts: ts, role: role, hasToolCall: hasToolCall, parts: parts)
+                                  ts: ts, role: role, hasToolCall: hasToolCall, parts: parts,
+                                  generatedTokens: generatedTokens)
         }
         return out
     }

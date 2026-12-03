@@ -21,14 +21,12 @@ final class ServerLog {
         var model: String?
     }
 
-    /// Generation window of one completed request.
+    /// Generation window of one completed request, taken from this log or from
+    /// the journal.
     struct Span {
         var end: Date
         var seconds: Double
         var tokens: Int
-        /// Spans in different busy periods never overlapped: the log showed
-        /// nothing in flight between them.
-        var busyPeriod: Int
         var start: Date { end.addingTimeInterval(-seconds) }
     }
 
@@ -64,7 +62,9 @@ final class ServerLog {
     /// Generation windows of the latest day's completed requests. Kept apart
     /// from `completions` so that its cap doesn't truncate the day.
     private(set) var spans: [Span] = []
-    private var busyPeriod = 0
+    /// The last completion before the log showed nothing in flight, if it ever
+    /// has. Requests started since can't have been generating before it.
+    private var idleSince: Date?
 
     init(bionicRoot: String) {
         self.dir = bionicRoot + "/server-logs"
@@ -193,6 +193,7 @@ final class ServerLog {
         // Bionic can include model output in its logs; that output may quote
         // these marker strings (for example, when generating source code).
         if isStartLine(line) {
+            if pendingRequests.isEmpty { idleSince = lastCompletion?.ts }
             pendingRequests.append(PendingRequest(startedAt: ts ?? Date(), model: startModel(line)))
             generating = true
         } else if isCompletionLine(line), var c = parseCompletion(line, ts: ts) {
@@ -206,8 +207,7 @@ final class ServerLog {
             if completions.count > 1000 {
                 completions.removeFirst(completions.count - 1000)
             }
-            recordSpan(c)
-            if pendingRequests.isEmpty { busyPeriod += 1 }
+            recordSpan(c, notBefore: request == nil ? nil : idleSince)
         }
     }
 
@@ -216,36 +216,73 @@ final class ServerLog {
     /// The logged duration covers the whole request, but on streaming calls
     /// the logged tok/s times generation only. The generation window is
     /// therefore the last tokens / tps seconds before the completion line.
-    private func recordSpan(_ c: Completion) {
-        let seconds = c.tps > 0 ? min(c.seconds, Double(c.tokens) / c.tps) : c.seconds
+    /// `notBefore` stops whole-second timestamps from making sequential calls
+    /// look overlapped.
+    private func recordSpan(_ c: Completion, notBefore: Date?) {
+        var seconds = c.tps > 0 ? min(c.seconds, Double(c.tokens) / c.tps) : c.seconds
+        if let floor = notBefore, floor < c.ts {
+            seconds = min(seconds, c.ts.timeIntervalSince(floor))
+        }
         guard c.tokens > 0, seconds > 0 else { return }
         let dayStart = Calendar.current.startOfDay(for: c.ts)
         if let first = spans.first, first.end < dayStart {
             spans.removeAll { $0.end < dayStart }
         }
-        spans.append(Span(end: c.ts, seconds: seconds, tokens: c.tokens, busyPeriod: busyPeriod))
+        spans.append(Span(end: c.ts, seconds: seconds, tokens: c.tokens))
     }
 
-    /// Today's tokens/sec across all requests. 0 = nothing completed today.
-    func combinedTpsToday(now: Date = Date()) -> Double {
+    /// How far back from the newest completion the current combined speed looks.
+    /// Requests still in flight have no token count yet, so a much shorter
+    /// window reads low whenever calls run in parallel.
+    static let latestWindow: TimeInterval = 5 * 60
+
+    /// Spans from both sources, counting a call that both saw only once. The
+    /// log's window wins because it leaves out prompt processing.
+    static func mergeSpans(log: [Span], journal: [Span]) -> [Span] {
+        var unmatched = log
+        var out = log
+        for j in journal {
+            if let i = unmatched.firstIndex(where: {
+                abs($0.end.timeIntervalSince(j.end)) <= 10
+                    && abs($0.tokens - j.tokens) <= max(50, $0.tokens / 4)
+            }) {
+                unmatched.remove(at: i)
+            } else {
+                out.append(j)
+            }
+        }
+        return out
+    }
+
+    /// Combined speed of the requests that finished today. 0 = none yet.
+    static func combinedTpsToday(_ spans: [Span], now: Date = Date()) -> Double {
         let todayStart = Calendar.current.startOfDay(for: now)
-        return ServerLog.combinedTps(spans.filter { $0.end >= todayStart })
+        return combinedTps(spans.filter { $0.end >= todayStart })
+    }
+
+    /// Combined speed over `latestWindow` up to the newest completion, and when
+    /// that was. Anchored there rather than at the present, so the figure holds
+    /// while the next requests are still generating.
+    static func latestCombined(_ spans: [Span]) -> (tps: Double, end: Date)? {
+        guard let end = spans.map({ $0.end }).max() else { return nil }
+        let tps = combinedTps(spans, from: end.addingTimeInterval(-latestWindow))
+        return tps > 0 ? (tps, end) : nil
     }
 
     /// All generated tokens over the wall-clock time during which at least one
-    /// request was generating, so two parallel 30 t/s requests read as 60.
-    static func combinedTps(_ spans: [Span]) -> Double {
-        var tokens = 0
+    /// request was generating, so two parallel 30 t/s requests read as 60. A
+    /// request that straddles `from` counts pro rata.
+    static func combinedTps(_ spans: [Span], from: Date = .distantPast) -> Double {
+        var tokens = 0.0
         var busySeconds = 0.0
-        for period in Dictionary(grouping: spans, by: { $0.busyPeriod }).values {
-            var coveredUntil = Date.distantPast
-            for s in period.sorted(by: { $0.start < $1.start }) {
-                tokens += s.tokens
-                busySeconds += max(0, s.end.timeIntervalSince(max(s.start, coveredUntil)))
-                coveredUntil = max(coveredUntil, s.end)
-            }
+        var coveredUntil = from
+        for s in spans.sorted(by: { $0.start < $1.start }) where s.end > from {
+            let inside = s.end.timeIntervalSince(max(s.start, from))
+            tokens += Double(s.tokens) * min(1, inside / s.seconds)
+            busySeconds += max(0, s.end.timeIntervalSince(max(s.start, coveredUntil)))
+            coveredUntil = max(coveredUntil, s.end)
         }
-        return busySeconds > 0 ? Double(tokens) / busySeconds : 0
+        return busySeconds > 0 ? tokens / busySeconds : 0
     }
 
     private func expireStaleRequests(now: Date = Date()) {

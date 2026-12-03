@@ -165,11 +165,11 @@ final class Engine: ObservableObject {
         daily = stats.daily
         recent = stats.recent
         phase = r.phase
-        lastCallTs = stats.latestCall?.ts ?? 0
         if serverLog.generating { phase = .generating }
         genSecToday = stats.genSecToday
         peakTpsToday = stats.peakTpsToday
-        combinedTpsToday = serverLog.combinedTpsToday()
+        let spans = ServerLog.mergeSpans(log: serverLog.spans, journal: r.spans)
+        combinedTpsToday = ServerLog.combinedTpsToday(spans)
         if let top = stats.modelTokensToday.max(by: { $0.value < $1.value }) {
             topModelToday = top.key
             topModelTokensToday = top.value
@@ -179,30 +179,31 @@ final class Engine: ObservableObject {
         }
         tokenizerBadge = r.stats.estTokens == 0 ? "exact" : "~est."
 
-        if phase == .generating {
-            // The server log has no per-token progress line, so a live speed
-            // isn't available mid-call — show the state instead.
-            currentTps = 0
-            speedSub = "in flight"
+        // The headline always shows the newest finished data, including while
+        // further requests are generating.
+        let journalCall = stats.recent.first { $0.tps > 0 }
+        let journalTs = journalCall?.ts ?? 0
+        let apiTs = serverLog.lastCompletion.map { Int64($0.ts.timeIntervalSince1970 * 1000) } ?? 0
+        lastCallTs = stats.latestCall?.ts ?? 0
+        if let latest = ServerLog.latestCombined(spans) {
+            let ts = Int64(latest.end.timeIntervalSince1970 * 1000)
+            lastCallTs = max(lastCallTs, ts)
+            currentTps = latest.tps
+            speedSub = "combined, last 5 min · " + Engine.timeAgo(ts)
+        } else if apiTs > journalTs, let c = serverLog.lastCompletion, c.tps > 0 {
+            // No generation windows to combine: show the newest single call,
+            // from the journal (Bionic UI) or the server log (API).
+            currentTps = c.tps
+            speedSub = "last call (API) · " + Engine.timeAgo(apiTs)
+        } else if let l = journalCall {
+            currentTps = l.tps
+            speedSub = "last call · " + Engine.timeAgo(l.ts)
+        } else if avgTps > 0 {
+            currentTps = avgTps
+            speedSub = "avg (all-time)"
         } else {
-            // Show whichever source is newer: a journal call (Bionic UI) or
-            // an API-only call (e.g. Copilot via the base URL) captured by
-            // the server log.
-            let journalTs = stats.latestCall?.ts ?? 0
-            let apiTs = serverLog.lastCompletion.map { Int64($0.ts.timeIntervalSince1970 * 1000) } ?? 0
-            if apiTs > journalTs, let c = serverLog.lastCompletion, c.tps > 0 {
-                currentTps = c.tps
-                speedSub = "last call (API) · " + Engine.timeAgo(apiTs)
-            } else if let l = stats.latestCall, l.tps > 0 {
-                currentTps = l.tps
-                speedSub = "last call · " + Engine.timeAgo(l.ts)
-            } else if avgTps > 0 {
-                currentTps = avgTps
-                speedSub = "avg (all-time)"
-            } else {
-                currentTps = 0
-                speedSub = "no calls yet"
-            }
+            currentTps = 0
+            speedSub = "no calls yet"
         }
 
         let active = Set(live.loaded.map { $0.id })
@@ -323,10 +324,10 @@ final class Engine: ObservableObject {
         let idleStale = phase == .idle && lastCallTs > 0
             && (Date().timeIntervalSince1970 * 1000 - Double(lastCallTs)) / 1000 > 60
         let num: String
-        if phase == .generating {
-            num = "…"
-        } else if currentTps > 0 && !idleStale {
+        if currentTps > 0 && !idleStale {
             num = String(format: "%.1f t/s", currentTps)
+        } else if phase == .generating {
+            num = "…"   // nothing finished yet
         } else {
             num = idleStale ? "idle" : "—"
         }
@@ -372,6 +373,7 @@ final class Engine: ObservableObject {
             "estValueUSD": valueUSD,
             "avgTps": avgTps,
             "combinedTpsToday": combinedTpsToday,
+            "currentTps": currentTps,
             "phase": phase.rawValue,
             "daily": daily.map { ["day": iso.string(from: $0.day), "tokens": $0.tokens] },
             "recentCalls": recent.map { ["ts": $0.ts, "model": $0.model, "tokens": $0.tokens, "tps": $0.tps] },
@@ -643,11 +645,21 @@ struct OverviewView: View {
             HStack(spacing: 16) {
                 // Left: hero metric (current speed)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(engine.phase == .generating ? "status" : "current speed")
-                        .font(.system(size: 9, weight: .semibold))
-                        .textCase(.uppercase)
-                        .foregroundStyle(.tertiary)
-                    if engine.phase == .generating {
+                    HStack(spacing: 4) {
+                        Text("current speed")
+                            .foregroundStyle(.tertiary)
+                        if engine.phase == .generating {
+                            Circle()
+                                .fill(.blue)
+                                .frame(width: 6, height: 6)
+                                .opacity(engine.pulsing ? 1 : 0.4)
+                            Text("generating")
+                                .foregroundStyle(.blue)
+                        }
+                    }
+                    .font(.system(size: 9, weight: .semibold))
+                    .textCase(.uppercase)
+                    if engine.phase == .generating && engine.currentTps == 0 {
                         Text("Generating…")
                             .font(.system(size: 26, weight: .bold, design: .rounded))
                             .foregroundStyle(.blue)
@@ -665,6 +677,7 @@ struct OverviewView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.tertiary)
                 }
+                .help("Tokens from all requests finished in the 5 minutes up to the newest one, divided by the time at least one was running, so parallel requests add up. Updates as requests finish.")
                 
                 Spacer()
                 
@@ -688,7 +701,7 @@ struct OverviewView: View {
                         Text(engine.combinedTpsToday > 0 ? String(format: "%.1f t/s", engine.combinedTpsToday) : "—")
                             .font(.system(size: 14, weight: .semibold).monospacedDigit())
                     }
-                    .help("Tokens from completed requests in the server log, divided by the time at least one was generating, so parallel requests add up. Excludes prompt processing on streaming calls.")
+                    .help("Tokens from all of today's finished requests, divided by the time at least one was running, so parallel requests add up.")
                     HStack(spacing: 4) {
                         Text("Peak speed")
                             .font(.system(size: 10))

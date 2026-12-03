@@ -19,7 +19,8 @@ heuristic fallback for models that ship none.
 
 ## Features
 
-- **Overview** — hero current tokens/sec (labelled "current speed") beside a
+- **Overview** — hero current tokens/sec (labelled "current speed", summed
+  across parallel requests) beside a
   "today" block with average speed, combined speed (parallel requests add up),
   peak speed and total run time. A 3×2 icon
   grid: tokens today, tokens (all), estimated $ value, calls today, top model
@@ -28,8 +29,9 @@ heuristic fallback for models that ship none.
   the last few calls with column headers (speed, tokens, model, duration, time).
 - **Live status** — menu-bar label + in-app phase indicator
   (Generating / Tool running / Idle) driven by the Bionic local API and the
-  journal's activity gaps. When idle for more than a minute the menu bar shows
-  `● idle` instead of a stale speed number.
+  journal's activity gaps. While requests are generating, the newest finished
+  speed stays on screen with a generating marker (`⚡︎`). When idle for more
+  than a minute the menu bar shows `● idle` instead of a stale speed number.
 - **Models** — one accordion per model you have used, sorted by recent use:
   call count, total tokens, average speed, estimated $, tools used, first/last
   used. New models appear automatically as you use them.
@@ -75,12 +77,22 @@ heuristic fallback for models that ship none.
    get dropped. The phase (generating / tool running / idle) comes from the
    live journal tail plus polling the Bionic local API
    (`http://127.0.0.1:1234/api/v0/models`).
-   **Combined speed** is computed separately, from today's server-log
-   completions: all generated tokens divided by the wall-clock time during
-   which at least one request was generating, with overlaps counted once. Two
-   parallel 30 t/s requests therefore read as 60 t/s. It updates as requests
-   finish, and log timestamps are whole seconds, so overlap edges are only
-   accurate to about 1 s.
+   **Combined speed** is all generated tokens divided by the wall-clock time
+   during which at least one request was generating, with overlaps counted
+   once, so two parallel 30 t/s requests read as 60 t/s. It combines two
+   sources, counting a call seen by both once:
+   - journal replies from every session, sub-sessions included whatever the
+     sub-session setting says. The window runs from the preceding message to
+     the reply, so it includes prompt processing; the token count is Bionic's
+     own.
+   - `omlx` completion lines in the server log (including API calls), timed as
+     `tokens / logged tok/s`. Log timestamps are whole seconds, so their
+     overlap edges are only accurate to about 1 s.
+
+   The headline and menu bar cover the 5 minutes up to the newest finished
+   request; the "today" row covers the whole day. Both update as requests
+   finish, since neither source reports progress mid-request. The today figure
+   is wall-clock based, so a request left open while the Mac slept lowers it.
 5. **Money** — estimated $ = input tokens × input price + output tokens ×
    output price, per model, with a `_default` fallback. For local models this
    is a comparison aid, not a billing figure.

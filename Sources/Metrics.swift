@@ -109,6 +109,8 @@ struct ScanResult {
     var error: String?
     var changed: Bool
     var hasProject: Bool
+    /// Generation windows of recently finished calls, for combined speed.
+    var spans: [ServerLog.Span] = []
 }
 
 // MARK: - Scanner (core, no UI)
@@ -290,6 +292,13 @@ final class Scanner {
         var bestScore = -Double.infinity
         var fsmSession: SessionInfo?
         var fsmEntries: [String: EntryRecord] = [:]
+        var spans: [ServerLog.Span] = []
+        var anyGenerating = false
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let activeSince = now - 10 * 60 * 1000
+        // Back to yesterday, so the latest speed survives midnight.
+        let spansSince = Int64(Calendar.current.startOfDay(for: Date())
+            .addingTimeInterval(-86400).timeIntervalSince1970 * 1000)
 
         guard let items = try? fm.contentsOfDirectory(atPath: bionic + "/projects") else {
             return ScanResult(stats: deriveStats(contextUsed: nil), phase: .idle, error: nil,
@@ -305,6 +314,16 @@ final class Scanner {
             do {
                 let sessions = try reader.sessions()
                 let entries = try reader.loadEntries()
+                spans += journalSpans(entries, since: spansSince)
+                // With several sessions in parallel, the one the status FSM
+                // follows is often idle while others wait on their model.
+                // Go by the message's own time: `updated_timestamp` can stay
+                // hours old on a session that is still working.
+                anyGenerating = anyGenerating || sessions.contains { s in
+                    guard let e = lastMessageEntry(from: s.head, entries: entries),
+                          e.role == "user" || e.role == "tool" else { return false }
+                    return (e.ts ?? 0) >= activeSince
+                }
 
                 var primary = sessions.filter { ($0.parent ?? "").isEmpty }
                 primary.sort { $0.updated > $1.updated }
@@ -372,7 +391,6 @@ final class Scanner {
         }
 
         // Live-status FSM (BUILD-PROMPT 3.2)
-        let now = Int64(Date().timeIntervalSince1970 * 1000)
         var phase = LivePhase.idle
         if let s = fsmSession, let e = lastMessageEntry(from: s.head, entries: fsmEntries) {
             switch e.role {
@@ -385,6 +403,7 @@ final class Scanner {
             }
             if let ts = e.ts, now - ts > 10 * 60 * 1000 { phase = .idle }
         }
+        if anyGenerating { phase = .generating }
 
         // Live context usage: full token count of the active session's conversation.
         var contextUsed: Int?
@@ -402,7 +421,24 @@ final class Scanner {
         }
 
         return ScanResult(stats: deriveStats(contextUsed: contextUsed), phase: phase,
-                          error: fatalErrorMsg, changed: changed, hasProject: hasProject)
+                          error: fatalErrorMsg, changed: changed, hasProject: hasProject,
+                          spans: spans)
+    }
+
+    /// One generation window per model reply finished since `since`: from the
+    /// message before it to the reply. Covers every session, including
+    /// sub-sessions left out of usage totals, because they load the machine
+    /// all the same. Reads all entries rather than walking session chains:
+    /// rewritten history drops finished replies from their chain.
+    private func journalSpans(_ entries: [String: EntryRecord], since: Int64) -> [ServerLog.Span] {
+        entries.values.compactMap { e in
+            guard let tokens = e.generatedTokens, tokens > 0, let ts = e.ts, ts >= since,
+                  let startTs = lastMessageEntry(from: e.prev, entries: entries)?.ts,
+                  let seconds = speedGap(tokens: tokens, gapSec: Double(ts - startTs) / 1000)
+            else { return nil }
+            return ServerLog.Span(end: Date(timeIntervalSince1970: Double(ts) / 1000),
+                                  seconds: seconds, tokens: tokens)
+        }
     }
 
     // MARK: aggregation
@@ -414,10 +450,14 @@ final class Scanner {
     /// Floor: 1 s, or tokens/ceiling s where the ceiling is the user-set
     /// `maxPlausibleTps` (default 1000).
     private func speedGap(_ m: EntryMeta) -> Double? {
-        guard m.gapSec > 0, m.gapSec <= config.maxGapSecondsForSpeed else { return nil }
+        speedGap(tokens: m.tokens, gapSec: m.gapSec)
+    }
+
+    private func speedGap(tokens: Int, gapSec: Double) -> Double? {
+        guard gapSec > 0, gapSec <= config.maxGapSecondsForSpeed else { return nil }
         let ceiling = config.maxPlausibleTps > 0 ? config.maxPlausibleTps : 1000.0
-        let floor = max(1.0, Double(m.tokens) / ceiling)
-        return m.gapSec >= floor ? m.gapSec : nil
+        let floor = max(1.0, Double(tokens) / ceiling)
+        return gapSec >= floor ? gapSec : nil
     }
 
     func deriveStats(contextUsed: Int? = nil) -> Stats {
