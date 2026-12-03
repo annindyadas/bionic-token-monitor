@@ -108,6 +108,12 @@ final class Engine: ObservableObject {
         guard !started else { return }
         started = true
         refreshLaunchAtLogin()
+        // A state write held back by the save interval must not be lost on quit.
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: nil
+        ) { _ in
+            MainActor.assumeIsolated { self.scanner.saveIfUnsaved() }
+        }
         scanTick()
         // Every 1.5 s: incremental journal scan
         Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { _ in
@@ -116,7 +122,9 @@ final class Engine: ObservableObject {
         // Dot pulse while generating (0.7 s period)
         Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { _ in
             Task { @MainActor in
-                if self.phase == .generating { self.pulsing.toggle() } else { self.pulsing = false }
+                // Assigning redraws the views even when the value stays the same.
+                if self.phase == .generating { self.pulsing.toggle() }
+                else if self.pulsing { self.pulsing = false }
             }
         }
         // Every 3 s: live model API + server-log activity (API calls)
@@ -134,7 +142,7 @@ final class Engine: ObservableObject {
     func scanTick() {
         let r = scanner.scan()
         self.fatalError = r.error
-        if r.changed { scanner.save() }
+        scanner.saveIfDue(changed: r.changed)
         publish(r)
     }
 
