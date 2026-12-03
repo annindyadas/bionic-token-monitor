@@ -50,9 +50,22 @@ struct ModelPricing: Identifiable {
 
 // MARK: - Engine
 
+/// What the menu bar item shows. Separate from `Engine` so that it can change
+/// while the popover is closed without the popover being redrawn.
+@MainActor
+final class MenuBarState: ObservableObject {
+    @Published private(set) var label = "○"
+    @Published private(set) var help = "Bionic Token Monitor"
+
+    func show(label: String, help: String) {
+        // Only real changes: assigning redraws even for an equal value.
+        if label != self.label { self.label = label }
+        if help != self.help { self.help = help }
+    }
+}
+
 @MainActor
 final class Engine: ObservableObject {
-    @Published var menuLabel = "○"
     @Published var phase: LivePhase = .idle
     @Published var loadedModel = "—"
     @Published var loadedContext: Int?
@@ -94,6 +107,10 @@ final class Engine: ObservableObject {
     private let serverLog: ServerLog
     private var live = LiveModel(data: nil)
     private var started = false
+    let menuBar = MenuBarState()
+    private(set) var popoverShown = false
+    private weak var popover: NSWindow?
+    private var lastScan: ScanResult?
 
     init() {
         let config = Config.load()
@@ -123,7 +140,7 @@ final class Engine: ObservableObject {
         Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { _ in
             Task { @MainActor in
                 // Assigning redraws the views even when the value stays the same.
-                if self.phase == .generating { self.pulsing.toggle() }
+                if self.popoverShown && self.phase == .generating { self.pulsing.toggle() }
                 else if self.pulsing { self.pulsing = false }
             }
         }
@@ -131,18 +148,17 @@ final class Engine: ObservableObject {
         Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { _ in
             Task { @MainActor in
                 self.serverLog.poll()
-                let m = await self.api.poll()
-                self.live = m
-                self.bionicOnline = m.online
-                self.publishHeader()
+                self.live = await self.api.poll()
+                if self.popoverShown { self.publishHeader() }
             }
         }
     }
 
     func scanTick() {
+        checkPopover()   // in case a visibility notification was missed
         let r = scanner.scan()
-        self.fatalError = r.error
         scanner.saveIfDue(changed: r.changed)
+        lastScan = r
         publish(r)
     }
 
@@ -156,12 +172,51 @@ final class Engine: ObservableObject {
         NSWorkspace.shared.open(URL(fileURLWithPath: Paths.configFile))
     }
 
+    // MARK: popover visibility
+
+    /// Follow the window that holds the popover's content.
+    func follow(popover window: NSWindow) {
+        guard window !== popover else { return }
+        popover = window
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+        ) { _ in MainActor.assumeIsolated { self.checkPopover() } }
+        // It is about to be shown, though the window may not say so yet.
+        setPopoverShown(true)
+    }
+
+    private func checkPopover() {
+        if let popover { setPopoverShown(popover.isVisible) }
+    }
+
+    func setPopoverShown(_ shown: Bool) {
+        guard shown != popoverShown else { return }
+        popoverShown = shown
+        // Catch up on what was held back while it was closed.
+        if shown, let lastScan { publish(lastScan) }
+    }
+
+    // MARK: publishing
+
     private func publish(_ r: ScanResult) {
         // API-driven calls (e.g. VS Code Copilot via the LM Studio base URL)
         // never write journal entries, so the journal-derived stats miss
         // them. The server log captures every request — fold the API-only
         // completions in (deduped against the journal) before publishing.
         let stats = scanner.mergeApiCompletions(r.stats, completions: serverLog.completions)
+        let spans = ServerLog.mergeSpans(log: serverLog.spans, journal: r.spans)
+        let nowPhase = serverLog.generating ? .generating : r.phase
+        let average = stats.totalGenSec > 0 ? Double(stats.totalTokens) / stats.totalGenSec : 0
+        let head = headline(stats, spans: spans, average: average)
+        menuBar.show(
+            label: Engine.menuText(hasData: stats.hasData, phase: nowPhase,
+                                   tps: head.tps, lastCallTs: head.lastCallTs),
+            help: "Bionic Token Monitor · Tokens today: " + Engine.fmtInt(stats.tokensToday)
+                + " · " + nowPhase.label)
+        // SwiftUI redraws a closed popover too, so it hears nothing until it opens.
+        guard popoverShown else { return }
+
+        fatalError = r.error
         hasData = stats.hasData
         hasProject = r.hasProject
         tokensToday = stats.tokensToday
@@ -169,14 +224,15 @@ final class Engine: ObservableObject {
         contextUsed = stats.contextUsed
         tokensAll = stats.totalTokens
         valueUSD = stats.valueUSD
-        avgTps = stats.totalGenSec > 0 ? Double(stats.totalTokens) / stats.totalGenSec : 0
+        avgTps = average
         daily = stats.daily
         recent = stats.recent
-        phase = r.phase
-        if serverLog.generating { phase = .generating }
+        phase = nowPhase
+        currentTps = head.tps
+        speedSub = head.sub
+        lastCallTs = head.lastCallTs
         genSecToday = stats.genSecToday
         peakTpsToday = stats.peakTpsToday
-        let spans = ServerLog.mergeSpans(log: serverLog.spans, journal: r.spans)
         combinedTpsToday = ServerLog.combinedTpsToday(spans)
         if let top = stats.modelTokensToday.max(by: { $0.value < $1.value }) {
             topModelToday = top.key
@@ -186,33 +242,6 @@ final class Engine: ObservableObject {
             topModelTokensToday = 0
         }
         tokenizerBadge = r.stats.estTokens == 0 ? "exact" : "~est."
-
-        // The headline always shows the newest finished data, including while
-        // further requests are generating.
-        let journalCall = stats.recent.first { $0.tps > 0 }
-        let journalTs = journalCall?.ts ?? 0
-        let apiTs = serverLog.lastCompletion.map { Int64($0.ts.timeIntervalSince1970 * 1000) } ?? 0
-        lastCallTs = stats.latestCall?.ts ?? 0
-        if let latest = ServerLog.latestCombined(spans) {
-            let ts = Int64(latest.end.timeIntervalSince1970 * 1000)
-            lastCallTs = max(lastCallTs, ts)
-            currentTps = latest.tps
-            speedSub = "combined, last 5 min · " + Engine.timeAgo(ts)
-        } else if apiTs > journalTs, let c = serverLog.lastCompletion, c.tps > 0 {
-            // No generation windows to combine: show the newest single call,
-            // from the journal (Bionic UI) or the server log (API).
-            currentTps = c.tps
-            speedSub = "last call (API) · " + Engine.timeAgo(apiTs)
-        } else if let l = journalCall {
-            currentTps = l.tps
-            speedSub = "last call · " + Engine.timeAgo(l.ts)
-        } else if avgTps > 0 {
-            currentTps = avgTps
-            speedSub = "avg (all-time)"
-        } else {
-            currentTps = 0
-            speedSub = "no calls yet"
-        }
 
         let active = Set(live.loaded.map { $0.id })
         
@@ -274,7 +303,29 @@ final class Engine: ObservableObject {
         allKnownModels = sortedModels
         syncPricing()
         publishHeader()
-        menuLabel = computeMenuLabel()
+    }
+
+    /// The speed the menu bar and the top of the popover show, with its caption.
+    /// The newest finished data stays up while further requests are generating.
+    private func headline(_ stats: Stats, spans: [ServerLog.Span], average: Double)
+        -> (tps: Double, sub: String, lastCallTs: Int64) {
+        let journalCall = stats.recent.first { $0.tps > 0 }
+        let journalTs = journalCall?.ts ?? 0
+        let apiTs = serverLog.lastCompletion.map { Int64($0.ts.timeIntervalSince1970 * 1000) } ?? 0
+        let lastTs = stats.latestCall?.ts ?? 0
+        if let latest = ServerLog.latestCombined(spans) {
+            let ts = Int64(latest.end.timeIntervalSince1970 * 1000)
+            return (latest.tps, "combined, last 5 min · " + Engine.timeAgo(ts), max(lastTs, ts))
+        } else if apiTs > journalTs, let c = serverLog.lastCompletion, c.tps > 0 {
+            // No generation windows to combine: show the newest single call,
+            // from the journal (Bionic UI) or the server log (API).
+            return (c.tps, "last call (API) · " + Engine.timeAgo(apiTs), lastTs)
+        } else if let l = journalCall {
+            return (l.tps, "last call · " + Engine.timeAgo(l.ts), lastTs)
+        } else if average > 0 {
+            return (average, "avg (all-time)", lastTs)
+        }
+        return (0, "no calls yet", lastTs)
     }
 
     /// Auto-detect: make sure every model we know about (used or loaded)
@@ -296,6 +347,7 @@ final class Engine: ObservableObject {
     }
 
     private func publishHeader() {
+        bionicOnline = live.online
         guard bionicOnline, let item = bestLoaded() else {
             loadedModel = bionicOnline ? "no LLM loaded" : "Bionic offline"
             loadedContext = nil
@@ -325,15 +377,16 @@ final class Engine: ObservableObject {
         return best ?? loaded.first
     }
 
-    private func computeMenuLabel() -> String {
+    private static func menuText(hasData: Bool, phase: LivePhase,
+                                 tps: Double, lastCallTs: Int64) -> String {
         guard hasData else { return "○" }
         // When idle and the last call is more than 60 s old, show "idle"
         // instead of a stale speed number.
         let idleStale = phase == .idle && lastCallTs > 0
             && (Date().timeIntervalSince1970 * 1000 - Double(lastCallTs)) / 1000 > 60
         let num: String
-        if currentTps > 0 && !idleStale {
-            num = String(format: "%.1f t/s", currentTps)
+        if tps > 0 && !idleStale {
+            num = String(format: "%.1f t/s", tps)
         } else if phase == .generating {
             num = "…"   // nothing finished yet
         } else {
@@ -466,13 +519,20 @@ final class Engine: ObservableObject {
 // MARK: - App
 
 struct MenuBarLabel: View {
-    @ObservedObject var engine: Engine
+    let engine: Engine
+    @ObservedObject private var menuBar: MenuBarState
+
+    init(engine: Engine) {
+        self.engine = engine
+        _menuBar = ObservedObject(wrappedValue: engine.menuBar)
+    }
+
     var body: some View {
         // The label view lives as long as the app does, so starting the
         // engine here (idempotent) means the menu bar updates even when the
         // widget window has never been opened (e.g. after auto-start at login).
-        Text(engine.menuLabel)
-            .help("Bionic Token Monitor · Tokens today: " + Engine.fmtInt(engine.tokensToday) + " · " + engine.phase.label)
+        Text(menuBar.label)
+            .help(menuBar.help)
             .task { engine.start() }
     }
 }
@@ -507,6 +567,7 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(PopoverProbe(engine: engine))
         .task { engine.start() }
     }
 
@@ -561,6 +622,30 @@ struct ContentView: View {
             AboutView(engine: engine)
         }
     }
+}
+
+/// Tells the engine which window the popover content is in.
+struct PopoverProbe: NSViewRepresentable {
+    let engine: Engine
+
+    final class ProbeView: NSView {
+        var engine: Engine?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window, let engine else { return }
+            // Later: SwiftUI is mid-update here, when publishing isn't allowed.
+            Task { @MainActor in engine.follow(popover: window) }
+        }
+    }
+
+    func makeNSView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.engine = engine
+        return view
+    }
+
+    func updateNSView(_ view: ProbeView, context: Context) {}
 }
 
 // MARK: - Card helper
