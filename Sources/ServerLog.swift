@@ -21,6 +21,15 @@ final class ServerLog {
         var model: String?
     }
 
+    /// Generation window of one completed request, taken from this log or from
+    /// the journal.
+    struct Span {
+        var end: Date
+        var seconds: Double
+        var tokens: Int
+        var start: Date { end.addingTimeInterval(-seconds) }
+    }
+
     private struct PendingRequest {
         var startedAt: Date
         var model: String?
@@ -40,7 +49,6 @@ final class ServerLog {
     private var fileID: UInt64?
     private var tail = ""
     private var pendingRequests: [PendingRequest] = []
-    private var primed = false
     private var caughtUp = false
 
     /// A request has started but not yet completed (API or journal call).
@@ -51,6 +59,12 @@ final class ServerLog {
     private(set) var lastTps: Double = 0
     /// Every completion seen since launch (capped), oldest first.
     private(set) var completions: [Completion] = []
+    /// Generation windows of the latest day's completed requests. Kept apart
+    /// from `completions` so that its cap doesn't truncate the day.
+    private(set) var spans: [Span] = []
+    /// The last completion before the log showed nothing in flight, if it ever
+    /// has. Requests started since can't have been generating before it.
+    private var idleSince: Date?
 
     init(bionicRoot: String) {
         self.dir = bionicRoot + "/server-logs"
@@ -78,25 +92,14 @@ final class ServerLog {
 
         // A new file means log rotation. Read it from the start, preserving
         // pending requests that began in the previous file. A truncation also
-        // resets the byte cursor; pending requests still expire by age.
-        // Read the new file from its beginning (don't re-prime) so request
-        // events written to it before this poll aren't missed. The
-        // skip-to-end snapshot is only done once, at startup, by
-        // catchUpToday().
+        // resets the byte cursor; pending requests still expire by age. This
+        // includes a first log that appears after launch: catchUpToday() has
+        // already parked the cursor on any file that existed then.
         if f != self.file || id != fileID || size < offset {
             file = f
             fileID = id
             offset = 0
             tail = ""
-        }
-
-        // First time we see this file (startup, before catch-up parked the
-        // tail): skip to the end so we only observe requests that start
-        // after we begin watching.
-        if !primed {
-            offset = size
-            primed = true
-            return
         }
 
         guard size > offset else { return }
@@ -106,9 +109,13 @@ final class ServerLog {
             try fh.seek(toOffset: offset)
             let chunk = fh.readDataToEndOfFile()
             guard !chunk.isEmpty else { return }
-            let text = String(data: chunk, encoding: .utf8) ?? ""
-            let combined = tail + text
-            // Only consume complete lines; keep a trailing partial line.
+            // Lossy decoding: a chunk that ends mid-character must not be
+            // discarded wholesale.
+            let combined = tail + String(decoding: chunk, as: UTF8.self)
+            // The bytes are consumed here; a partial line lives on in `tail`,
+            // so it must not be read from the file a second time.
+            offset += UInt64(chunk.count)
+            // Only process complete lines; keep a trailing partial line.
             guard let nl = combined.range(of: "\n", options: .backwards) else {
                 tail = combined
                 return
@@ -118,7 +125,6 @@ final class ServerLog {
             for line in complete.split(separator: "\n") {
                 process(String(line))
             }
-            offset = size - UInt64(tail.utf8.count)
         } catch {
             // Leave offset unchanged so the next poll retries.
         }
@@ -132,11 +138,14 @@ final class ServerLog {
         guard let files = try? fm.contentsOfDirectory(atPath: monthDir) else { return nil }
         let candidates = files.filter { $0.hasPrefix(today) && $0.hasSuffix(".log") }
         // Rotation files are numbered .1.log, .2.log, ... — the highest N is newest.
-        return candidates.max { a, b in
+        let newest = candidates.max { a, b in
             let na = a.dropFirst(today.count + 1).dropLast(4)
             let nb = b.dropFirst(today.count + 1).dropLast(4)
             return (Int(na) ?? 0) < (Int(nb) ?? 0)
         }
+        // Full path: a bare file name would resolve against the process's
+        // working directory, and nothing written after launch would be read.
+        return newest.map { monthDir + "/" + $0 }
     }
 
     /// One-time: read all of today's log files from the top so API-only
@@ -172,7 +181,6 @@ final class ServerLog {
             fileID = (attrs?[.systemFileNumber] as? NSNumber)?.uint64Value
             offset = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
             tail = ""
-            primed = true
         }
         // Preserve recent unmatched starts so a request already running at
         // monitor launch remains visible. Old or abandoned starts expire.
@@ -185,6 +193,7 @@ final class ServerLog {
         // Bionic can include model output in its logs; that output may quote
         // these marker strings (for example, when generating source code).
         if isStartLine(line) {
+            if pendingRequests.isEmpty { idleSince = lastCompletion?.ts }
             pendingRequests.append(PendingRequest(startedAt: ts ?? Date(), model: startModel(line)))
             generating = true
         } else if isCompletionLine(line), var c = parseCompletion(line, ts: ts) {
@@ -198,7 +207,82 @@ final class ServerLog {
             if completions.count > 1000 {
                 completions.removeFirst(completions.count - 1000)
             }
+            recordSpan(c, notBefore: request == nil ? nil : idleSince)
         }
+    }
+
+    // MARK: combined throughput
+
+    /// The logged duration covers the whole request, but on streaming calls
+    /// the logged tok/s times generation only. The generation window is
+    /// therefore the last tokens / tps seconds before the completion line.
+    /// `notBefore` stops whole-second timestamps from making sequential calls
+    /// look overlapped.
+    private func recordSpan(_ c: Completion, notBefore: Date?) {
+        var seconds = c.tps > 0 ? min(c.seconds, Double(c.tokens) / c.tps) : c.seconds
+        if let floor = notBefore, floor < c.ts {
+            seconds = min(seconds, c.ts.timeIntervalSince(floor))
+        }
+        guard c.tokens > 0, seconds > 0 else { return }
+        let dayStart = Calendar.current.startOfDay(for: c.ts)
+        if let first = spans.first, first.end < dayStart {
+            spans.removeAll { $0.end < dayStart }
+        }
+        spans.append(Span(end: c.ts, seconds: seconds, tokens: c.tokens))
+    }
+
+    /// How far back from the newest completion the current combined speed looks.
+    /// Requests still in flight have no token count yet, so a much shorter
+    /// window reads low whenever calls run in parallel.
+    static let latestWindow: TimeInterval = 5 * 60
+
+    /// Spans from both sources, counting a call that both saw only once. The
+    /// log's window wins because it leaves out prompt processing.
+    static func mergeSpans(log: [Span], journal: [Span]) -> [Span] {
+        var unmatched = log
+        var out = log
+        for j in journal {
+            if let i = unmatched.firstIndex(where: {
+                abs($0.end.timeIntervalSince(j.end)) <= 10
+                    && abs($0.tokens - j.tokens) <= max(50, $0.tokens / 4)
+            }) {
+                unmatched.remove(at: i)
+            } else {
+                out.append(j)
+            }
+        }
+        return out
+    }
+
+    /// Combined speed of the requests that finished today. 0 = none yet.
+    static func combinedTpsToday(_ spans: [Span], now: Date = Date()) -> Double {
+        let todayStart = Calendar.current.startOfDay(for: now)
+        return combinedTps(spans.filter { $0.end >= todayStart })
+    }
+
+    /// Combined speed over `latestWindow` up to the newest completion, and when
+    /// that was. Anchored there rather than at the present, so the figure holds
+    /// while the next requests are still generating.
+    static func latestCombined(_ spans: [Span]) -> (tps: Double, end: Date)? {
+        guard let end = spans.map({ $0.end }).max() else { return nil }
+        let tps = combinedTps(spans, from: end.addingTimeInterval(-latestWindow))
+        return tps > 0 ? (tps, end) : nil
+    }
+
+    /// All generated tokens over the wall-clock time during which at least one
+    /// request was generating, so two parallel 30 t/s requests read as 60. A
+    /// request that straddles `from` counts pro rata.
+    static func combinedTps(_ spans: [Span], from: Date = .distantPast) -> Double {
+        var tokens = 0.0
+        var busySeconds = 0.0
+        var coveredUntil = from
+        for s in spans.sorted(by: { $0.start < $1.start }) where s.end > from {
+            let inside = s.end.timeIntervalSince(max(s.start, from))
+            tokens += Double(s.tokens) * min(1, inside / s.seconds)
+            busySeconds += max(0, s.end.timeIntervalSince(max(s.start, coveredUntil)))
+            coveredUntil = max(coveredUntil, s.end)
+        }
+        return busySeconds > 0 ? tokens / busySeconds : 0
     }
 
     private func expireStaleRequests(now: Date = Date()) {

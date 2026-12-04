@@ -109,6 +109,8 @@ struct ScanResult {
     var error: String?
     var changed: Bool
     var hasProject: Bool
+    /// Generation windows of recently finished calls, for combined speed.
+    var spans: [ServerLog.Span] = []
 }
 
 // MARK: - Scanner (core, no UI)
@@ -116,11 +118,37 @@ struct ScanResult {
 /// One pass: incremental journal scan + tokenization + aggregation + FSM.
 /// Used by the app (Engine) and by the `--dump` CLI.
 final class Scanner {
+    /// state.json costs in proportion to the whole history to rewrite, so the
+    /// app writes it at most this often, and once more on quit.
+    static var saveInterval: TimeInterval = 10
+
     var config: Config
-    var state: JournalState
+    private(set) var state: JournalState
     private(set) var fatalErrorMsg: String?
     private var tokenCache: [String: (bpe: BPE, exact: Bool)] = [:]
-    private var available: [(folder: String, bpe: BPE)] = []
+    /// Tokenizer files found at launch. Each takes tens of MB once loaded, so
+    /// that waits until a model needs it.
+    private var available: [(folder: String, path: String)] = []
+    private var tokenizers: [String: BPE?] = [:]
+    private var unsaved = false
+    private var lastSave = -TimeInterval.infinity
+
+    /// Open journals by database path.
+    private var journals: [String: JournalCache] = [:]
+
+    // Results kept while their inputs are unchanged, which is most ticks.
+    private struct SpanKey: Equatable {
+        var revision: Int
+        var since: Int64
+        var maxGap: Double
+        var maxTps: Double
+    }
+    private var spanMemo: [String: (key: SpanKey, spans: [ServerLog.Span])] = [:]
+    private var contextMemo: (revision: Int, session: String, head: String, model: String?, tokens: Int)?
+    /// Bumped whenever `state.entries` changes.
+    private var entriesRevision = 0
+    private var statsMemo: (revision: Int, today: Date, config: Config, stats: Stats)?
+    private var timesMemo: (revision: Int, sorted: [Int64])?
 
     init(config: Config) {
         self.config = config
@@ -145,11 +173,31 @@ final class Scanner {
         if let d = try? JSONEncoder().encode(state) {
             try? d.write(to: URL(fileURLWithPath: Paths.stateFile), options: .atomic)
         }
+        unsaved = false
+        lastSave = ProcessInfo.processInfo.systemUptime
+    }
+
+    /// `save`, unless one happened within `saveInterval`; the change is then
+    /// written by a later call.
+    func saveIfDue(changed: Bool) {
+        unsaved = unsaved || changed
+        if unsaved, ProcessInfo.processInfo.systemUptime - lastSave >= Scanner.saveInterval { save() }
+    }
+
+    func saveIfUnsaved() {
+        if unsaved { save() }
     }
 
     func clearState() {
         try? FileManager.default.removeItem(atPath: Paths.stateFile)
         state = JournalState()
+        entriesRevision += 1
+        // Read the journals from scratch as well.
+        journals = [:]
+        spanMemo = [:]
+        contextMemo = nil
+        unsaved = false
+        lastSave = -.infinity
     }
 
     // MARK: tokenizers
@@ -164,11 +212,19 @@ final class Scanner {
             }
             for name in names.sorted() {
                 let tj = pubPath + "/" + name + "/tokenizer.json"
-                guard FileManager.default.fileExists(atPath: tj), let bpe = BPE(tj) else { continue }
-                available.append((name, bpe))
+                guard FileManager.default.fileExists(atPath: tj) else { continue }
+                available.append((name, tj))
             }
         }
         available.sort { $0.folder < $1.folder }
+    }
+
+    /// nil when the file isn't a tokenizer this app can reproduce exactly.
+    private func tokenizer(_ path: String) -> BPE? {
+        if let t = tokenizers[path] { return t }
+        let t = autoreleasepool { BPE(path) }
+        tokenizers.updateValue(t, forKey: path)
+        return t
     }
 
     static func norm(_ s: String) -> String {
@@ -184,7 +240,8 @@ final class Scanner {
         var result: (bpe: BPE, exact: Bool)?
         if !n.isEmpty {
             for a in available where Scanner.norm(a.folder).contains(n) {
-                result = (a.bpe, true)
+                guard let b = tokenizer(a.path) else { continue }
+                result = (b, true)
                 break
             }
         }
@@ -198,7 +255,10 @@ final class Scanner {
             let rq = $1.folder.lowercased().contains("qwen") ? 0 : 1
             return lq == rq ? $0.folder < $1.folder : lq < rq
         }
-        return sorted.first.map { ($0.bpe, false) }
+        for a in sorted {
+            if let b = tokenizer(a.path) { return (b, false) }
+        }
+        return nil
     }
 
     private func countText(_ s: String, model: String?) -> (n: Int, exact: Bool) {
@@ -209,11 +269,11 @@ final class Scanner {
     }
 
     /// Per assistant entry: sum over parts (BUILD-PROMPT 3.3 step 5).
-    private func tokenize(_ e: EntryRecord, model: String?) -> (tokens: Int, reasoning: Int, exact: Bool) {
+    private func tokenize(_ parts: [[String: Any]], model: String?) -> (tokens: Int, reasoning: Int, exact: Bool) {
         var total = 0
         var reasoning = 0
         var exact = true
-        for p in e.parts {
+        for p in parts {
             let t = p["type"] as? String
             if t == "text" || t == "reasoning" {
                 let txt = (p["text"] as? String) ?? ""
@@ -237,16 +297,22 @@ final class Scanner {
     /// Assistant entries reuse the cached `entries` value (identical part set).
     /// Results are cached in `state.contextTokens` — BPE is O(n²) per piece, so
     /// re-counting a 460-entry chain every 1.5 s tick is not an option.
-    private func contextTokens(for e: EntryRecord, model: String?) -> Int {
+    private func contextTokens(for e: EntryRecord, model: String?,
+                               in journal: JournalCache) throws -> Int {
         if let c = state.contextTokens[e.id] { return c }
+        // Same part set as the usage counter — reuse the cache when present.
+        if e.role == "assistant", let n = state.entries[e.id]?.tokens {
+            state.contextTokens[e.id] = n
+            return n
+        }
+        guard let parts = try journal.parts(of: e.id) else { return 0 }
         if e.role == "assistant" {
-            // Same part set as the usage counter — reuse the cache when present.
-            let n = state.entries[e.id]?.tokens ?? tokenize(e, model: model).tokens
+            let n = tokenize(parts, model: model).tokens
             state.contextTokens[e.id] = n
             return n
         }
         var total = 0
-        for p in e.parts {
+        for p in parts {
             let t = p["type"] as? String
             if t == "text" {
                 let (n, _) = countText((p["text"] as? String) ?? "", model: model)
@@ -281,6 +347,11 @@ final class Scanner {
     // MARK: scan
 
     func scan() -> ScanResult {
+        // Parsing leaves autoreleased objects behind; free them every time.
+        autoreleasepool { scanJournals() }
+    }
+
+    private func scanJournals() -> ScanResult {
         fatalErrorMsg = nil
         let fm = FileManager.default
         let bionic = config.resolvedBionicRoot
@@ -289,22 +360,46 @@ final class Scanner {
         // NOTE: must not be NaN — any score > NaN is false, which would skip the first session.
         var bestScore = -Double.infinity
         var fsmSession: SessionInfo?
-        var fsmEntries: [String: EntryRecord] = [:]
+        var fsmJournal: JournalCache?
+        var present: [String: JournalCache] = [:]
+        // Read snapshots stay open until the context count is done.
+        defer { present.values.forEach { $0.release() } }
+        var spans: [ServerLog.Span] = []
+        var anyGenerating = false
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let activeSince = now - 10 * 60 * 1000
+        // Back to yesterday, so the latest speed survives midnight.
+        let spansSince = Int64(Calendar.current.startOfDay(for: Date())
+            .addingTimeInterval(-86400).timeIntervalSince1970 * 1000)
 
         guard let items = try? fm.contentsOfDirectory(atPath: bionic + "/projects") else {
+            journals = [:]
+            spanMemo = [:]
             return ScanResult(stats: deriveStats(contextUsed: nil), phase: .idle, error: nil,
                               changed: false, hasProject: false)
         }
 
         for name in items.sorted() {
             let db = bionic + "/projects/" + name + "/.internal/ng-sessions.sqlite"
-            guard fm.fileExists(atPath: db), let reader = try? JournalReader(dbPath: db) else {
-                continue
-            }
+            guard fm.fileExists(atPath: db) else { continue }
+            let journal = journals[db] ?? JournalCache(path: db)
+            present[db] = journal
+            guard journal.connect() else { continue }
             hasProject = true
             do {
-                let sessions = try reader.sessions()
-                let entries = try reader.loadEntries()
+                try journal.refresh()
+                let sessions = journal.sessions
+                var entries = journal.entries
+                spans += journalSpans(journal, since: spansSince)
+                // With several sessions in parallel, the one the status FSM
+                // follows is often idle while others wait on their model.
+                // Go by the message's own time: `updated_timestamp` can stay
+                // hours old on a session that is still working.
+                anyGenerating = anyGenerating || sessions.contains { s in
+                    guard let e = lastMessageEntry(from: s.head, entries: entries),
+                          e.role == "user" || e.role == "tool" else { return false }
+                    return (e.ts ?? 0) >= activeSince
+                }
 
                 var primary = sessions.filter { ($0.parent ?? "").isEmpty }
                 primary.sort { $0.updated > $1.updated }
@@ -318,26 +413,28 @@ final class Scanner {
                     if score > bestScore {
                         bestScore = score
                         fsmSession = s
-                        fsmEntries = entries
+                        fsmJournal = journal
                     }
 
                     let key = name + "/" + s.id
                     guard let head = s.head, !head.isEmpty, state.frontiers[key] != head else {
                         continue
                     }
-                    let chain = walkChain(head: head, frontier: state.frontiers[key], entries: entries)
+                    let chain = try journal.checkedWalk(head: head, frontier: state.frontiers[key])
+                    entries = journal.entries
                     var lastTs = state.lastTs[key]
                     for id in chain.reversed() {   // chronological
                         guard let e = entries[id] else { continue }
                         let prevTs = lastTs
                         if let ts = e.ts { lastTs = ts }
                         guard e.type == "message", e.role == "assistant",
-                              state.entries[id] == nil, let ts = e.ts else { continue }
-                        let (tokens, reasoning, exact) = tokenize(e, model: s.model)
+                              state.entries[id] == nil, let ts = e.ts,
+                              let parts = try journal.parts(of: id) else { continue }
+                        let (tokens, reasoning, exact) = tokenize(parts, model: s.model)
                         var gapSec = -1.0
                         if let pt = prevTs { gapSec = Double(ts - pt) / 1000.0 }
                         var tools: [String] = []
-                        for p in e.parts where (p["type"] as? String) == "toolCallRequest" {
+                        for p in parts where (p["type"] as? String) == "toolCallRequest" {
                             if let n = p["name"] as? String { tools.append(n) }
                         }
                         state.entries[id] = EntryMeta(
@@ -348,6 +445,7 @@ final class Scanner {
                             ts: ts,
                             gapSec: gapSec,
                             tools: tools)
+                        entriesRevision += 1
                         changed = true
                     }
                     state.frontiers[key] = head
@@ -371,10 +469,13 @@ final class Scanner {
             }
         }
 
+        journals = present
+        spanMemo = spanMemo.filter { present[$0.key] != nil }
+
         // Live-status FSM (BUILD-PROMPT 3.2)
-        let now = Int64(Date().timeIntervalSince1970 * 1000)
         var phase = LivePhase.idle
-        if let s = fsmSession, let e = lastMessageEntry(from: s.head, entries: fsmEntries) {
+        if let s = fsmSession, let journal = fsmJournal,
+           let e = lastMessageEntry(from: s.head, entries: journal.entries) {
             switch e.role {
             case "assistant":
                 phase = e.hasToolCall ? .toolRunning : .idle
@@ -385,24 +486,60 @@ final class Scanner {
             }
             if let ts = e.ts, now - ts > 10 * 60 * 1000 { phase = .idle }
         }
+        if anyGenerating { phase = .generating }
 
         // Live context usage: full token count of the active session's conversation.
         var contextUsed: Int?
-        if let s = fsmSession, let head = s.head, !head.isEmpty {
-            let cacheCountBefore = state.contextTokens.count
-            var total = 0
-            for id in walkChain(head: head, frontier: nil, entries: fsmEntries) {
-                guard let e = fsmEntries[id], e.type == "message" else { continue }
-                total += contextTokens(for: e, model: s.model)
+        if let s = fsmSession, let journal = fsmJournal, let head = s.head, !head.isEmpty {
+            if let m = contextMemo, m.revision == journal.revision, m.session == s.id,
+               m.head == head, m.model == s.model {
+                contextUsed = m.tokens
+            } else {
+                let cacheCountBefore = state.contextTokens.count
+                do {
+                    let entries = journal.entries
+                    var total = 0
+                    for id in walkChain(head: head, frontier: nil, entries: entries) {
+                        guard let e = entries[id], e.type == "message" else { continue }
+                        total += try contextTokens(for: e, model: s.model, in: journal)
+                    }
+                    contextUsed = total
+                    contextMemo = (journal.revision, s.id, head, s.model, total)
+                } catch {
+                    fatalErrorMsg = "context: \(error)"
+                }
+                // Persist the cache even when no new assistant entry arrived, so
+                // an idle session isn't re-tokenized after a restart.
+                if state.contextTokens.count > cacheCountBefore { changed = true }
             }
-            contextUsed = total
-            // Persist the cache even when no new assistant entry arrived, so an
-            // idle session isn't re-tokenized on every tick.
-            if state.contextTokens.count > cacheCountBefore { changed = true }
         }
 
         return ScanResult(stats: deriveStats(contextUsed: contextUsed), phase: phase,
-                          error: fatalErrorMsg, changed: changed, hasProject: hasProject)
+                          error: fatalErrorMsg, changed: changed, hasProject: hasProject,
+                          spans: spans)
+    }
+
+    /// One generation window per model reply finished since `since`: from the
+    /// message before it to the reply. Covers every session, including
+    /// sub-sessions left out of usage totals, because they load the machine
+    /// all the same. Reads all entries rather than walking session chains:
+    /// rewritten history drops finished replies from their chain.
+    private func journalSpans(_ journal: JournalCache, since: Int64) -> [ServerLog.Span] {
+        let key = SpanKey(revision: journal.revision, since: since,
+                          maxGap: config.maxGapSecondsForSpeed, maxTps: config.maxPlausibleTps)
+        if let m = spanMemo[journal.path], m.key == key { return m.spans }
+        let entries = journal.entries
+        let spans: [ServerLog.Span] = journal.replyIDs.compactMap { id in
+            guard let e = entries[id], let tokens = e.generatedTokens, tokens > 0,
+                  let ts = e.ts, ts >= since,
+                  let startTs = lastMessageEntry(from: e.prev, entries: entries)?.ts,
+                  let seconds = speedGap(tokens: tokens, gapSec: Double(ts - startTs) / 1000)
+            else { return nil }
+            return ServerLog.Span(end: Date(timeIntervalSince1970: Double(ts) / 1000),
+                                  seconds: seconds, tokens: tokens)
+        }
+        spanMemo[journal.path] = (key, spans)
+        return spans
     }
 
     // MARK: aggregation
@@ -414,13 +551,31 @@ final class Scanner {
     /// Floor: 1 s, or tokens/ceiling s where the ceiling is the user-set
     /// `maxPlausibleTps` (default 1000).
     private func speedGap(_ m: EntryMeta) -> Double? {
-        guard m.gapSec > 0, m.gapSec <= config.maxGapSecondsForSpeed else { return nil }
+        speedGap(tokens: m.tokens, gapSec: m.gapSec)
+    }
+
+    private func speedGap(tokens: Int, gapSec: Double) -> Double? {
+        guard gapSec > 0, gapSec <= config.maxGapSecondsForSpeed else { return nil }
         let ceiling = config.maxPlausibleTps > 0 ? config.maxPlausibleTps : 1000.0
-        let floor = max(1.0, Double(m.tokens) / ceiling)
-        return m.gapSec >= floor ? m.gapSec : nil
+        let floor = max(1.0, Double(tokens) / ceiling)
+        return gapSec >= floor ? gapSec : nil
     }
 
     func deriveStats(contextUsed: Int? = nil) -> Stats {
+        let todayStart = Calendar.current.startOfDay(for: Date())
+        var s: Stats
+        if let m = statsMemo, m.revision == entriesRevision, m.today == todayStart,
+           m.config == config {
+            s = m.stats
+        } else {
+            s = aggregate(todayStart: todayStart)
+            statsMemo = (entriesRevision, todayStart, config, s)
+        }
+        s.contextUsed = contextUsed
+        return s
+    }
+
+    private func aggregate(todayStart: Date) -> Stats {
         var byModel: [String: ModelStats] = [:]
         var totalCalls = 0
         var totalTokens = 0
@@ -431,13 +586,22 @@ final class Scanner {
         var recent: [RecentCall] = []
         var dayBuckets: [Int64: Int] = [:]
 
-        let cal = Calendar.current
-        let todayStart = cal.startOfDay(for: Date())
         var tokensToday = 0
         var callsToday = 0
         var genSecToday = 0.0
         var peakTpsToday = 0.0
         var modelTokensToday: [String: Int] = [:]
+
+        // Calendar arithmetic is slow, so each recent day is worked out once.
+        let cal = Calendar.current
+        let oldestDay = todayStart.addingTimeInterval(-14 * 86400)
+        var days: [DateInterval] = []
+        func dayStart(of d: Date) -> Date? {
+            if let known = days.first(where: { $0.start <= d && d < $0.end }) { return known.start }
+            guard let day = cal.dateInterval(of: .day, for: d) else { return nil }
+            days.append(day)
+            return day.start
+        }
 
         for (_, m) in state.entries {
             totalCalls += 1
@@ -447,7 +611,8 @@ final class Scanner {
             if m.ts > lastUsed { lastUsed = m.ts }
             if let g = speedGap(m) { totalGenSec += g }
 
-            var ms = byModel[m.model] ?? ModelStats()
+            // Taken out while edited, so its tool counts aren't copied each time.
+            var ms = byModel.removeValue(forKey: m.model) ?? ModelStats()
             ms.calls += 1
             ms.tokens += m.tokens
             ms.reasoningTokens += m.reasoningTokens
@@ -461,12 +626,12 @@ final class Scanner {
             for t in m.tools { ms.tools[t, default: 0] += 1 }
             byModel[m.model] = ms
 
+            // A day never starts after a moment in it: older entries need no lookup.
             let d = Date(timeIntervalSince1970: Double(m.ts) / 1000)
-            if let dayStart = cal.dateInterval(of: .day, for: d)?.start,
-               dayStart >= todayStart.addingTimeInterval(-14 * 86400) {
-                let key = Int64(dayStart.timeIntervalSince1970)
+            if d >= oldestDay, let day = dayStart(of: d), day >= oldestDay {
+                let key = Int64(day.timeIntervalSince1970)
                 dayBuckets[key] = (dayBuckets[key] ?? 0) + m.tokens
-                if dayStart == todayStart {
+                if day == todayStart {
                     tokensToday += m.tokens
                     callsToday += 1
                     modelTokensToday[m.model, default: 0] += m.tokens
@@ -515,7 +680,6 @@ final class Scanner {
         s.valueUSD = valueUSD
         s.firstUsed = firstUsed
         s.lastUsed = lastUsed
-        s.contextUsed = contextUsed
         return s
     }
 
@@ -534,13 +698,19 @@ final class Scanner {
 
         let cal = Calendar.current
         let todayStart = cal.startOfDay(for: Date())
-        let journalTs = state.entries.values.map { $0.ts }
+        let journalTs = sortedEntryTimes()
         let windowMs = Int64(dedupWindowSec * 1000)
 
         for c in completions {
             let ts = Int64(c.ts.timeIntervalSince1970 * 1000)
             // Already counted by the journal?
-            if journalTs.contains(where: { abs($0 - ts) <= windowMs }) { continue }
+            var lo = 0
+            var hi = journalTs.count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if journalTs[mid] < ts - windowMs { lo = mid + 1 } else { hi = mid }
+            }
+            if lo < journalTs.count, journalTs[lo] <= ts + windowMs { continue }
 
             let model = c.model ?? "api"
             let tps = c.tps > 0 ? c.tps : (c.seconds > 0 ? Double(c.tokens) / c.seconds : 0)
@@ -589,5 +759,12 @@ final class Scanner {
         s.recent = Array(s.recent.prefix(50))
         s.latestCall = s.recent.first
         return s
+    }
+
+    private func sortedEntryTimes() -> [Int64] {
+        if let m = timesMemo, m.revision == entriesRevision { return m.sorted }
+        let sorted = state.entries.values.map { $0.ts }.sorted()
+        timesMemo = (entriesRevision, sorted)
+        return sorted
     }
 }
