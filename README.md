@@ -28,9 +28,10 @@ heuristic fallback for models that ship none.
   a usage bar chart with a Daily / Weekly / Monthly / Yearly range switcher, and
   the last few calls with column headers (speed, tokens, model, duration, time).
 - **Live status** — menu-bar label + in-app phase indicator
-  (Generating / Tool running / Idle) driven by the Bionic local API and the
-  journal's activity gaps. While requests are generating, the newest finished
-  speed stays on screen with a generating marker (`⚡︎`). When idle for more
+  (Generating / Tool running / Idle) driven by the journal's activity gaps,
+  the server log and the model engine's GPU use. While requests are generating,
+  however long they take, the newest finished speed stays on screen with a
+  generating marker (`⚡︎`). When idle for more
   than a minute the menu bar shows `● idle` instead of a stale speed number.
 - **Models** — one accordion per model you have used, sorted by recent use:
   call count, total tokens, average speed, estimated $, tools used, first/last
@@ -77,6 +78,10 @@ heuristic fallback for models that ship none.
    get dropped. The phase (generating / tool running / idle) comes from the
    live journal tail plus polling the Bionic local API
    (`http://127.0.0.1:1234/api/v0/models`).
+   The journal records a reply only once it is finished, and some runtimes log
+   nothing while generating, so the app also reads from the I/O registry how
+   much GPU time processes under LM Studio's folder (`~/.lmstudio`) used. At 20%
+   or more it shows generating, however long ago the request started.
    **Combined speed** is all generated tokens divided by the wall-clock time
    during which at least one request was generating, with overlaps counted
    once, so two parallel 30 t/s requests read as 60 t/s. It combines two
@@ -189,8 +194,11 @@ fields optional, defaults in parentheses). Can also be overridden per launch via
   counts and are marked as estimates in the UI.
 - **Ad-hoc signed, not notarized** — Gatekeeper friction when distributing
 copies to other Macs.
-- **Live speed is sampled** — phase/speed come from a polling interval plus
-  journal tail activity, not hard real-time signals.
+- **Live speed is sampled** — phase/speed come from polling, not hard
+  real-time signals. The speed itself only moves when a request finishes.
+- **GPU activity is per engine, not per request** — a busy engine shows as
+  generating even if the request it is working on never finishes. Engines that
+  run from outside `~/.lmstudio` aren't seen.
 
 ## Project layout
 
@@ -202,6 +210,7 @@ Sources/
   BPE.swift       BPE tokenizer (validated 100% vs HF tokenizers)
   ByteTable.swift byte -> token id helpers for BPE
   LiveAPI.swift   Bionic local API polling
+  EngineActivity.swift  model engine GPU use, from the I/O registry
   Pricing.swift   config model + paths
   main.swift      CLI dispatch (--doctor/--selftest/--rescan/--dump) + app entry
 build.sh          swiftc build + .app bundle + Info.plist

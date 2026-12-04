@@ -105,6 +105,9 @@ final class Engine: ObservableObject {
     var scanner: Scanner
     private let api: LiveAPI
     private let serverLog: ServerLog
+    private let activity: EngineActivity
+    /// The model engine was working the GPU at the last reading.
+    var engineBusy = false
     private var live = LiveModel(data: nil)
     private var started = false
     let menuBar = MenuBarState()
@@ -117,6 +120,7 @@ final class Engine: ObservableObject {
         self.scanner = Scanner(config: config)
         self.api = LiveAPI(base: config.apiBase)
         self.serverLog = ServerLog(bionicRoot: config.resolvedBionicRoot)
+        self.activity = EngineActivity(bionicRoot: config.resolvedBionicRoot)
     }
 
     var statusText: String { phase.label }
@@ -125,6 +129,7 @@ final class Engine: ObservableObject {
         guard !started else { return }
         started = true
         refreshLaunchAtLogin()
+        _ = activity.sample()   // the starting point for the next reading
         // A state write held back by the save interval must not be lost on quit.
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: nil
@@ -144,9 +149,10 @@ final class Engine: ObservableObject {
                 else if self.pulsing { self.pulsing = false }
             }
         }
-        // Every 3 s: live model API + server-log activity (API calls)
+        // Every 3 s: engine GPU use, live model API + server-log activity (API calls)
         Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { _ in
             Task { @MainActor in
+                self.engineBusy = self.activity.sample()
                 self.serverLog.poll()
                 self.live = await self.api.poll()
                 if self.popoverShown { self.publishHeader() }
@@ -205,7 +211,9 @@ final class Engine: ObservableObject {
         // completions in (deduped against the journal) before publishing.
         let stats = scanner.mergeApiCompletions(r.stats, completions: serverLog.completions)
         let spans = ServerLog.mergeSpans(log: serverLog.spans, journal: r.spans)
-        let nowPhase = serverLog.generating ? .generating : r.phase
+        // The journal and log only show a long request starting, so a working
+        // engine counts however long ago that was.
+        let nowPhase = serverLog.generating || engineBusy ? .generating : r.phase
         let average = stats.totalGenSec > 0 ? Double(stats.totalTokens) / stats.totalGenSec : 0
         let head = headline(stats, spans: spans, average: average)
         menuBar.show(

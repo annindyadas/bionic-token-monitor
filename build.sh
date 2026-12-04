@@ -28,6 +28,7 @@ swiftc -O -target arm64-apple-macosx13.0 \
     Sources/BPE.swift \
     Sources/Journal.swift \
     Sources/LiveAPI.swift \
+    Sources/EngineActivity.swift \
     Sources/ServerLog.swift \
     Sources/Pricing.swift \
     Sources/Metrics.swift \
@@ -35,7 +36,7 @@ swiftc -O -target arm64-apple-macosx13.0 \
     Sources/main.swift \
     -o build-tmp/BionicTokenMonitor \
     -Xcc -fmodule-map-file="$(pwd)/build-tmp/sqlite3.modulemap" \
-    -framework SwiftUI -framework AppKit -framework ServiceManagement -lsqlite3
+    -framework SwiftUI -framework AppKit -framework ServiceManagement -framework IOKit -lsqlite3
 
 cp build-tmp/BionicTokenMonitor "$BIN"
 chmod 755 "$BIN"
