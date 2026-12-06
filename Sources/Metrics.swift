@@ -535,12 +535,22 @@ final class Scanner {
         let cal = Calendar.current
         let todayStart = cal.startOfDay(for: Date())
         let journalTs = state.entries.values.map { $0.ts }
+        var pricedJournalCalls = Set<Int>()
         let windowMs = Int64(dedupWindowSec * 1000)
 
         for c in completions {
             let ts = Int64(c.ts.timeIntervalSince1970 * 1000)
             // Already counted by the journal?
-            if journalTs.contains(where: { abs($0 - ts) <= windowMs }) { continue }
+            if let i = journalTs.indices.first(where: {
+                !pricedJournalCalls.contains($0) && abs(journalTs[$0] - ts) <= windowMs
+            }) {
+                // Journal entries include generated tokens but not the prompt;
+                // use the server log to add the missing input-token estimate.
+                if pricedJournalCalls.insert(i).inserted {
+                    s.valueUSD += Double(c.prompt) / 1_000_000 * config.inputPerM(c.model ?? "api")
+                }
+                continue
+            }
 
             let model = c.model ?? "api"
             let tps = c.tps > 0 ? c.tps : (c.seconds > 0 ? Double(c.tokens) / c.seconds : 0)
@@ -581,7 +591,8 @@ final class Scanner {
 
             s.recent.append(RecentCall(ts: ts, model: model, tokens: c.tokens,
                                        gap: -1, tps: tps))
-            s.valueUSD += Double(c.tokens) / 1_000_000 * config.outputPerM(model)
+            s.valueUSD += Double(c.prompt) / 1_000_000 * config.inputPerM(model)
+                + Double(c.tokens) / 1_000_000 * config.outputPerM(model)
         }
 
         s.recent.sort { $0.ts > $1.ts }
